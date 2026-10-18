@@ -668,6 +668,14 @@ sources are module-relative by default. A relative source can name one item in a
 repository. The resolved path must stay inside the target home. A relative directory source that ends with `/` creates
 fan-in links for all direct children. The sibling checkout must be present before planning.
 
+A fan-in target mapping such as `foo/: {target: ~/bar, prefix: foo}` adds the declared prefix to each child's name:
+`foo/a` becomes `~/bar/foo-a`. An explicit `prefix: custom` produces `~/bar/custom-a`.
+The `prefix` field accepts only a string or null, with null as its default.
+Without `prefix`, or with `prefix: ~`, a mapping keeps child names unchanged.
+The string form `foo/: ~/bar` also keeps child names unchanged. Target lists can mix strings and mappings.
+The optional `exclude` list defaults to empty and matches exact direct-child basenames before the prefix is added.
+It does not expand glob patterns. Newly excluded managed links follow normal stale-link cleanup.
+
 External fan-in cleanup is limited to symlinks that resolve to direct children of the declared source directory. Other
 entries in the target directory are not managed by that declaration.
 

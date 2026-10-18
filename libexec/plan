@@ -560,8 +560,8 @@ class Plan
 
   def normalize_links(config, dir)
     normalize_map(config["links"]).flat_map do |source, targets|
-      normalize_link_targets(targets, source).flat_map do |target|
-        link_actions(dir, source, target)
+      normalize_link_targets(targets, source).flat_map do |link|
+        link_actions(dir, source, link)
       end
     end
   end
@@ -570,15 +570,45 @@ class Plan
     targets = value.is_a?(Array) ? value : [value]
     raise "links target list must not be empty for #{source}" if targets.empty?
 
-    targets.map do |target|
-      raise "links target must be a string for #{source}" unless target.is_a?(String)
+    targets.map { |target| normalize_link_target(target, source) }
+  end
 
-      target
+  def normalize_link_target(value, source)
+    return {target: value, prefix: nil, exclude: []} if value.is_a?(String)
+
+    raise "links target must be a string or mapping for #{source}" unless value.is_a?(Hash)
+    raise "links target mapping requires a source ending in /: #{source}" unless source.end_with?("/")
+    raise "Unsupported links target keys for #{source}" unless (value.keys - %w[target prefix exclude]).empty?
+
+    target = value["target"]
+    prefix = value["prefix"]
+    exclude = value.fetch("exclude", [])
+    raise "links target must be a string for #{source}" unless target.is_a?(String)
+    validate_link_prefix!(prefix, source)
+    validate_link_exclusions!(exclude, source)
+
+    {target:, prefix:, exclude:}
+  end
+
+  def validate_link_prefix!(prefix, source)
+    return if prefix.nil? || (prefix.is_a?(String) && !prefix.empty? && !prefix.match?(%r{[/\\\x00]}))
+
+    raise "links prefix must be null or a non-empty filename component for #{source}"
+  end
+
+  def validate_link_exclusions!(exclude, source)
+    raise "links exclude must be a list for #{source}" unless exclude.is_a?(Array)
+    unless exclude.all? { |child|
+        child.is_a?(String) && !["", ".", ".."].include?(child) && !child.match?(%r{[/\\\x00]})
+      }
+      raise "links exclude items must be direct child names for #{source}"
     end
   end
 
-  def link_actions(dir, source, target)
-    return fan_in_link_actions(dir, source, target) if source.end_with?("/")
+  def link_actions(dir, source, link)
+    return fan_in_link_actions(dir, source, link) if source.end_with?("/")
+
+    target = link.fetch(:target)
     return external_link_actions(dir, source, target) if external_source?(source)
 
     [link_action(dir, source, target)]
@@ -621,18 +651,21 @@ class Plan
     Pathname.new(link_source_path_at(dir, source))
   end
 
-  def fan_in_link_actions(dir, source, target)
+  def fan_in_link_actions(dir, source, link)
     source_dir = fan_in_source_dir(dir, source)
+    target = link.fetch(:target)
+    prefix = link.fetch(:prefix)
 
     raise "Link fan-in source is not a directory: #{source}" unless source_dir.directory?
 
     children = current_fan_in_children(dir, source, source_dir)
 
     children.filter_map do |child|
+      next if link.fetch(:exclude).include?(child.basename.to_s)
       next if suppressed_fan_in_child?(source, target, child)
 
       child_source = File.join(source, child.basename.to_s)
-      child_target = File.join(target, child.basename.to_s)
+      child_target = File.join(target, [prefix, child.basename.to_s].compact.join("-"))
       link_action(dir, child_source, child_target, fan_in_metadata(source, target))
     end
   end
@@ -807,24 +840,27 @@ class Plan
 
   def normalize_links_at(commit, config, dir)
     normalize_map(config["links"]).flat_map do |source, targets|
-      normalize_link_targets(targets, source).flat_map do |target|
-        link_actions_at_commit(commit, dir, source, target)
+      normalize_link_targets(targets, source).flat_map do |link|
+        link_actions_at_commit(commit, dir, source, link)
       end
     end
   end
 
-  def link_actions_at_commit(commit, dir, source, target)
+  def link_actions_at_commit(commit, dir, source, link)
+    target = link.fetch(:target)
     return [link_action_at(dir, source, target)] unless source.end_with?("/")
 
     source_dir = fan_in_source_dir_at(dir, source)
+    prefix = link.fetch(:prefix)
     children = fan_in_children_at(commit, dir, source, source_dir)
 
     children.filter_map do |child|
       child_path = Pathname.new(child.to_s)
+      next if link.fetch(:exclude).include?(child_path.basename.to_s)
       next if suppressed_fan_in_child?(source, target, child_path)
 
       child_source = File.join(source, child_path.basename.to_s)
-      child_target = File.join(target, child_path.basename.to_s)
+      child_target = File.join(target, [prefix, child_path.basename.to_s].compact.join("-"))
       link_action_at(dir, child_source, child_target, fan_in_metadata(source, target))
     end
   end
@@ -1228,20 +1264,22 @@ class Plan
     resolved = candidate.dirname.join(resolved) unless resolved.absolute?
     return nil unless resolved.cleanpath.dirname == context.fetch(:source_dir)
 
-    stale_live_fan_in_action(context.fetch(:source), context.fetch(:target), candidate, value, context.fetch(:mod))
+    stale_live_fan_in_action(context, candidate, value, resolved.cleanpath.basename.to_s)
   end
 
-  def stale_live_fan_in_action(source, target, candidate, value, mod)
-    child = candidate.basename.to_s
+  def stale_live_fan_in_action(context, candidate, value, child)
+    mod = context.fetch(:mod)
+    source = File.join(context.fetch(:source), child)
+    target = File.join(context.fetch(:target), candidate.basename.to_s)
     stale_link_action(
       {
-        id: "#{mod.fetch(:id)}:link:#{File.join(source, child)}->#{File.join(target, child)}",
+        id: "#{mod.fetch(:id)}:link:#{source}->#{target}",
         module_id: mod.fetch(:id),
         module_name: mod.fetch(:name),
         phase: mod.fetch(:phase),
         repo_role: mod.fetch(:repo_role),
-        source: File.join(source, child),
-        target: File.join(target, child),
+        source:,
+        target:,
         link_value: value
       }
     )

@@ -103,6 +103,25 @@ Link sources are module-relative by default. A relative source can name an item 
 path stays inside the target home. A relative directory source that ends with `/` links all direct children. The sibling
 checkout must be present before planning. A source beginning with `~/` or `/` names a live target-home source.
 
+To add a prefix to each child's link name:
+
+```yaml
+all:
+  links:
+    foo/:
+      target: ~/bar
+      prefix: foo
+      exclude: [README.md, .gitkeep]
+```
+
+This declaration links `foo/a` to `~/bar/foo-a` and `foo/b` to `~/bar/foo-b`.
+An explicit `prefix: custom` produces `custom-a` and `custom-b` instead.
+The default `prefix` is null. Without `prefix`, or with `prefix: ~`, a mapping preserves child names as `~/bar/a` and `~/bar/b`.
+The string form `foo/: ~/bar` also preserves child names.
+Target lists can mix strings and mappings. Fan-in links include direct children only.
+The optional `exclude` list contains exact child names. It defaults to an empty list and applies before the prefix.
+Tilde does not expand glob patterns. A newly excluded managed link follows normal stale-link cleanup.
+
 Recommended module sections:
 
 ```text

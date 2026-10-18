@@ -274,7 +274,7 @@ write_repo() {
 
 	local ajans=${repo%/*}/ajans
 
-	mkdir -p "$ajans/skills/demo" "$ajans/skills/legacy" "$repo/app" "$repo/section"
+	mkdir -p "$ajans/skills/demo" "$ajans/skills/legacy" "$repo/app/foo" "$repo/section"
 	printf '# Demo\n' >"$ajans/skills/demo/SKILL.md"
 	printf '# Legacy\n' >"$ajans/skills/legacy/SKILL.md"
 
@@ -295,7 +295,14 @@ all:
     - ~/shared
     - ~/.config/app/cache
   links:
-    ../../ajans/skills/: ~/.agents/skills
+    ../../ajans/skills/:
+      - ~/.agents/skills
+      - target: ~/.local/bin
+        prefix: agent
+    foo/:
+      target: ~/.local/bin
+      prefix: foo
+      exclude: [README.md]
     source.txt: ~/.config/app/source.txt
     ~/shared: ~/.config/app/shared
   copies:
@@ -312,6 +319,7 @@ EOF
 	printf 'copy\n' >"$repo/app/copy.txt"
 	printf 'seed\n' >"$repo/app/seed.txt"
 	printf 'reset\n' >"$repo/app/reset.txt"
+	touch "$repo/app/foo/a" "$repo/app/foo/b" "$repo/app/foo/README.md"
 
 	mkdir -p "$repo/ordered"
 	cat >"$repo/ordered/README.md" <<'EOF'
@@ -743,6 +751,11 @@ main() {
 	[[ -L $home/.config/app/shared ]]
 	[[ -L $home/.agents/skills/demo ]]
 	[[ -L $home/.agents/skills/legacy ]]
+	[[ $(readlink "$home/.local/bin/agent-demo") == "$home/Dropbox/ajans/skills/demo" ]]
+	[[ -L $home/.local/bin/agent-legacy ]]
+	[[ $(readlink "$home/.local/bin/foo-a") == "$repo/app/foo/a" ]]
+	[[ $(readlink "$home/.local/bin/foo-b") == "$repo/app/foo/b" ]]
+	[[ ! -e $home/.local/bin/foo-README.md && ! -L $home/.local/bin/foo-README.md ]]
 	[[ -d $home/shared ]]
 	[[ -d $home/.config/app/cache ]]
 	[[ $(readlink "$home/.agents/skills/demo") == "$home/Dropbox/ajans/skills/demo" ]]
@@ -773,14 +786,21 @@ main() {
 	'
 
 	rm -rf "$home/Dropbox/ajans/skills/legacy"
+	printf 'unmanaged\n' >"$home/.local/bin/agent-unmanaged"
+	ln -s "$repo/app/source.txt" "$home/.local/bin/unrelated"
 	HOME=$home XDG_STATE_HOME=$state "$tilde" plan --repo "$repo" --platform linux --host "$host" >"$fan_in_plan_json"
 	FAN_IN_PLAN_JSON=$fan_in_plan_json ruby -rjson -e '
 		plan = JSON.parse(File.read(ENV.fetch("FAN_IN_PLAN_JSON"), encoding: "UTF-8"))
 		unlink = plan.fetch("actions").find { |action| action.fetch("kind") == "unlink" && action.fetch("target") == "~/.agents/skills/legacy" }
 		abort "missing stale external fan-in cleanup" unless unlink
+		abort "missing prefixed external fan-in cleanup" unless plan.fetch("actions").any? { |action| action.fetch("kind") == "unlink" && action.fetch("source") == "../../ajans/skills/legacy" && action.fetch("target") == "~/.local/bin/agent-legacy" }
 	'
 	HOME=$home XDG_STATE_HOME=$state "$tilde" apply --plan "$fan_in_plan_json" >"$fan_in_apply_json"
 	[[ ! -L $home/.agents/skills/legacy ]]
+	[[ ! -L $home/.local/bin/agent-legacy ]]
+	[[ -L $home/.local/bin/agent-demo ]]
+	grep -Fxq 'unmanaged' "$home/.local/bin/agent-unmanaged"
+	[[ -L $home/.local/bin/unrelated ]]
 
 	printf 'local seed\n' >"$home/.config/app/seed.txt"
 	printf 'local reset\n' >"$home/.config/app/reset.txt"
@@ -798,6 +818,8 @@ main() {
 		abort "seed should leave existing real target unchanged" unless seed&.fetch("status") == "unchanged"
 		reset = apply.fetch("results").find { |result| result.fetch("action_id") == "public/app:reset:reset.txt->~/.config/app/reset.txt" }
 		abort "reset should restore drifted target" unless reset&.fetch("status") == "changed"
+		link = apply.fetch("results").find { |result| result.fetch("action_id") == "public/app:link:foo/a->~/.local/bin/foo-a" }
+		abort "prefixed link should be unchanged on second apply" unless link&.fetch("status") == "unchanged"
 	'
 
 	cat >"$repo/app/README.md" <<'EOF'
@@ -807,6 +829,10 @@ all:
     - ~/shared
     - ~/.config/app/cache
   links:
+    foo/:
+      target: ~/.local/bin
+      prefix: custom
+      exclude: [README.md, b]
     ~/shared: ~/.config/app/shared
   copies:
     copy.txt: ~/.config/app/copy.txt
@@ -827,11 +853,16 @@ EOF
 		unlink = plan.fetch("actions").find { |action| action.fetch("kind") == "unlink" && action.fetch("target") == "~/.config/app/source.txt" }
 		abort "missing stale link removal action" unless unlink
 		abort "stale link removal should keep old link value" unless unlink.fetch("link_value").end_with?("/app/source.txt")
+		abort "missing cleanup after prefix change" unless plan.fetch("actions").any? { |action| action.fetch("kind") == "unlink" && action.fetch("target") == "~/.local/bin/foo-a" && action.fetch("link_value").end_with?("/app/foo/a") }
 	'
 
 	HOME=$home XDG_STATE_HOME=$state PATH=$fake_bin:$PATH "$tilde" apply --plan "$stale_plan_json" >"$stale_apply_json"
 	[[ ! -L $home/.config/app/source.txt ]]
 	[[ -L $home/.config/app/shared ]]
+	[[ ! -L $home/.local/bin/foo-a && ! -L $home/.local/bin/foo-b ]]
+	[[ $(readlink "$home/.local/bin/custom-a") == "$repo/app/foo/a" ]]
+	[[ ! -e $home/.local/bin/custom-b && ! -L $home/.local/bin/custom-b ]]
+	[[ ! -e $home/.local/bin/custom-README.md && ! -L $home/.local/bin/custom-README.md ]]
 
 	STALE_APPLY_JSON=$stale_apply_json ruby -rjson -e '
 		apply = JSON.parse(File.read(ENV.fetch("STALE_APPLY_JSON"), encoding: "UTF-8"))

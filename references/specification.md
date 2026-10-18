@@ -497,7 +497,36 @@ Linux sudoers baseline. Early modules still follow the normal section order and 
 
 Link sources are module-relative by default. A relative link source MAY refer to a sibling checkout outside the data
 repository. The resolved path MUST stay inside the target home. A relative directory source that ends with `/` creates
-fan-in links for all direct children of the sibling directory. The sibling checkout MUST be present before planning.
+fan-in links for all direct children. The sibling checkout MUST be present before planning.
+
+A `links` value can be a target string or a non-empty list of targets.
+For a source ending in `/`, a target can also be a mapping with `target`, an optional `prefix`, and an optional `exclude`:
+
+```yaml
+all:
+  links:
+    foo/:
+      target: ~/bar
+      prefix: foo
+      exclude: [README.md, .gitkeep]
+```
+
+This declaration links `foo/a` to `~/bar/foo-a` and `foo/b` to `~/bar/foo-b`.
+The `prefix` field accepts a string or null. Its default is null. A value of `custom` produces `custom-a` and `custom-b`.
+Tilde inserts one hyphen between the prefix and the child's basename. It links direct children only, without recursion.
+The mapping's `target` MUST be a string. A string prefix MUST be non-empty and MUST NOT contain `/`, `\`, or NUL.
+Without `prefix`, or with `prefix: ~`, a mapping preserves each child's basename. Boolean prefixes MUST be rejected.
+Tilde MUST reject unsupported mapping keys and mappings for sources without a final `/`.
+A target list can contain both strings and mappings.
+Both `foo/: ~/bar` and `foo/: {target: ~/bar}` produce `~/bar/a` and `~/bar/b`.
+
+The `exclude` field defaults to an empty list. Each entry MUST be a non-empty string that names one direct child.
+Entries MUST NOT be `.`, `..`, or contain `/`, `\`, or NUL. Tilde matches exact basenames before it adds a prefix.
+Tilde does not expand glob patterns. Excluding a directory excludes that child as a whole.
+Exclusions apply separately to each target in a target list.
+
+Prefix changes, newly excluded children, and removed children use the same cleanup and managedness checks as other links.
+Reconstruction of the previous manifest MUST use the prefix and exclusions declared at the applied commit.
 
 A link source that starts with `~/` or `/` is a target-home source and MUST stay inside the target home. Use target-home
 sources for managed links between live home paths. When both source and target are inside `~/Dropbox`, Tilde MUST write

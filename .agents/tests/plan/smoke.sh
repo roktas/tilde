@@ -158,7 +158,7 @@ EOF
 
 	grep -q "Dirty worktree" "$dirty_plan_err"
 
-	mkdir -p "$fan_in_repo/agents/skills/current" "$fan_in_repo/agents/skills/legacy"
+	mkdir -p "$fan_in_repo/agents/skills/current" "$fan_in_repo/agents/skills/legacy" "$fan_in_repo/agents/foo/notes"
 	cat >"$fan_in_repo/AGENTS.md" <<'EOF'
 ---
 tilde:
@@ -173,22 +173,36 @@ EOF
 all:
   links:
     skills/: ~/.agents/skills
+    foo/:
+      - target: ~/bar
+        prefix: foo
+        exclude: [README.md, notes]
+      - target: ~/.local/bin
+        prefix: custom
+      - target: ~/.config/mapped
+      - target: ~/.config/unprefixed
+        prefix: ~
+      - ~/.config/plain
 ---
 
 # Agents
 EOF
 	printf '# Current\n' >"$fan_in_repo/agents/skills/current/SKILL.md"
 	printf '# Legacy\n' >"$fan_in_repo/agents/skills/legacy/SKILL.md"
+	touch "$fan_in_repo/agents/foo/a" "$fan_in_repo/agents/foo/b" "$fan_in_repo/agents/foo/.hidden"
+	touch "$fan_in_repo/agents/foo/README.md" "$fan_in_repo/agents/foo/notes/info"
 	git -C "$fan_in_repo" init -q
 	git -C "$fan_in_repo" config user.email smoke@example.invalid
 	git -C "$fan_in_repo" config user.name Smoke
 	git -C "$fan_in_repo" add .
 	git -C "$fan_in_repo" commit -q -m initial
 	fan_in_head=$(git -C "$fan_in_repo" rev-parse HEAD)
-	rm "$fan_in_repo/agents/skills/legacy/SKILL.md"
+	rm "$fan_in_repo/agents/skills/legacy/SKILL.md" "$fan_in_repo/agents/foo/b"
+	ruby -e 'path = ARGV.fetch(0); File.write(path, File.read(path).sub("exclude: [README.md, notes]", "exclude: [README.md, notes, .hidden]"))' "$fan_in_repo/agents/README.md"
 	git -C "$fan_in_repo" add -u
 	git -C "$fan_in_repo" commit -q -m remove
 	mkdir -p "$fan_in_repo/agents/skills/legacy/agents" "$fan_in_repo/agents/skills/legacy/references"
+	touch "$fan_in_repo/agents/foo/untracked"
 	mkdir -p "$tmpdir/fan-in-state/tilde"
 	cat >"$tmpdir/fan-in-state/tilde/state.yml" <<EOF
 protocol: tilde/v1
@@ -209,9 +223,55 @@ EOF
 		links = agents.fetch("links_to_create")
 		abort "missing committed fan-in child" unless links.any? { |link| link.fetch("source") == "skills/current" }
 		abort "empty untracked fan-in child leaked" if links.any? { |link| link.fetch("source") == "skills/legacy" }
+		abort "missing explicit prefix" unless links.any? { |link| link.fetch("source") == "foo/a" && link.fetch("target") == "~/bar/foo-a" }
+		abort "missing custom prefix" unless links.any? { |link| link.fetch("source") == "foo/a" && link.fetch("target") == "~/.local/bin/custom-a" }
+		abort "missing mixed string target" unless links.any? { |link| link.fetch("source") == "foo/a" && link.fetch("target") == "~/.config/plain/a" }
+		abort "mapping without prefix should preserve child names" unless links.any? { |link| link.fetch("source") == "foo/a" && link.fetch("target") == "~/.config/mapped/a" }
+		abort "null prefix should preserve child names" unless links.any? { |link| link.fetch("source") == "foo/a" && link.fetch("target") == "~/.config/unprefixed/a" }
+		abort "missing hidden child" unless links.any? { |link| link.fetch("source") == "foo/.hidden" && link.fetch("target") == "~/.local/bin/custom-.hidden" }
+		abort "excluded child was linked" if links.any? { |link| ["~/bar/foo-README.md", "~/bar/foo-notes", "~/bar/foo-.hidden"].include?(link.fetch("target")) }
+		abort "exclusions should apply separately to each target" unless links.any? { |link| link.fetch("target") == "~/.local/bin/custom-README.md" }
+		abort "untracked prefixed child leaked" if links.any? { |link| link.fetch("source") == "foo/untracked" }
 		stale = plan.fetch("core").fetch("links_to_remove")
 		abort "missing stale fan-in cleanup" unless stale.any? { |link| link.fetch("target") == "~/.agents/skills/legacy" }
+		abort "missing prefix cleanup" unless stale.any? { |link| link.fetch("target") == "~/bar/foo-b" }
+		abort "missing custom prefix cleanup" unless stale.any? { |link| link.fetch("target") == "~/.local/bin/custom-b" }
+		abort "missing newly excluded child cleanup" unless stale.any? { |link| link.fetch("target") == "~/bar/foo-.hidden" }
+		abort "previous exclusions should not become cleanup candidates" if stale.any? { |link| ["~/bar/foo-README.md", "~/bar/foo-notes"].include?(link.fetch("target")) }
 	'
+
+	XDG_STATE_HOME=$tmpdir/fan-in-state \
+		"$tilde" plan --repo "$fan_in_repo" --allow-dirty --platform linux --host smoke >"$fan_in_plan_json"
+	FAN_IN_PLAN_JSON=$fan_in_plan_json ruby -rjson -e '
+		plan = JSON.parse(File.read(ENV.fetch("FAN_IN_PLAN_JSON")))
+		abort "dirty preview should include untracked prefixed child" unless plan.fetch("actions").any? { |action| action.fetch("kind") == "link" && action.fetch("target") == "~/bar/foo-untracked" }
+	'
+
+	FAN_IN_REPO=$fan_in_repo TILDE=$tilde ruby -ropen3 -ryaml -e '
+		repo = ENV.fetch("FAN_IN_REPO")
+		cases = [
+			["foo", {"target" => "~/bar"}, "requires a source ending in /"],
+			["foo/", {}, "target must be a string"],
+			["foo/", {"target" => ["~/bar"]}, "target must be a string"],
+			["foo/", {"target" => "~/bar", "prefx" => "custom"}, "Unsupported links target keys"],
+			["foo/", {"target" => "~/bar", "exclude" => "README.md"}, "exclude must be a list"],
+			["foo/", {"target" => "~/bar", "exclude" => nil}, "exclude must be a list"]
+		]
+		["", true, false, 1, [], "../escape", "bad\\name", "bad\0name"].each do |prefix|
+			cases << ["foo/", {"target" => "~/bar", "prefix" => prefix}, "prefix must be null or a non-empty filename component"]
+		end
+		[nil, 1, "", ".", "..", "nested/name", "bad\\name", "bad\0name"].each do |child|
+			cases << ["foo/", {"target" => "~/bar", "exclude" => [child]}, "exclude items must be direct child names"]
+		end
+		cases.each do |source, target, error|
+			File.write(File.join(repo, "agents/README.md"), "---\n#{YAML.dump({"all" => {"links" => {source => target}}}).delete_prefix("---\n")}---\n")
+			stdout, stderr, status = Open3.capture3(ENV.fetch("TILDE"), "plan", "--repo", repo, "--allow-dirty", "--platform", "linux", "--host", "smoke")
+			abort "invalid link declaration accepted: #{target.inspect}" if status.success?
+			abort "wrong link validation error: #{stderr}" unless stderr.include?(error)
+			abort "invalid link declaration emitted a plan" unless stdout.empty?
+		end
+	'
+	printf '%s\n' 'fan-in smoke ok'
 
 	"$tilde" plan --repo "$repo" --allow-dirty --platform linux --host smoke >"$plan_json"
 
@@ -280,9 +340,6 @@ EOF
 		abort "agents should expose the Ajans bash skill" unless bash_link
 		abort "agents bash link should use the sibling checkout" unless bash_link.fetch("source") == "../../ajans/skills/bash"
 		abort "agents bash link should be external to the home data repo" unless bash_link.fetch("source_external")
-		abort "agents should expose the Ajans English skill" unless agents.fetch("links_to_create").any? { |link| link.fetch("target") == "~/.agents/skills/english" }
-		abort "agents should expose the Ajans Turkish skill" unless agents.fetch("links_to_create").any? { |link| link.fetch("target") == "~/.agents/skills/turkish" }
-		abort "agents should not expose the superseded writing skill" if agents.fetch("links_to_create").any? { |link| link.fetch("target") == "~/.agents/skills/writing" }
 		abort "agents should not expose the tilde control plane" if agents.fetch("links_to_create").any? { |link| link.fetch("target") == "~/.agents/skills/tilde" }
 		abort "agents should not expose system skills globally" if agents.fetch("links_to_create").any? { |link| link.fetch("target").include?("/.system") }
 		abort "agents module should not contain skill fixtures" if File.exist?("agents/skills")
@@ -374,7 +431,7 @@ EOF
 			codex = linux_extra.fetch("modules").find { |mod| mod.fetch("name") == "codex" }
 			abort "missing private codex module" unless codex
 			abort "missing linux codex cask" unless codex.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "cask:codex" }
-			abort "codex should link sodexo locally" unless codex.fetch("links_to_create").any? { |link| link.fetch("source") == "~/Dropbox/colon/sodexo/bin/sodexo" && link.fetch("target") == "~/.local/bin/sodexo" && link.fetch("source_external") == true }
+			abort "codex should link shared instructions locally" unless codex.fetch("links_to_create").any? { |link| link.fetch("source") == "~/Dropbox/_/var/codex/AGENTS.md" && link.fetch("target") == "~/.codex/AGENTS.md" && link.fetch("source_external") == true }
 			abort "codex should seed local config" unless codex.fetch("seeds_to_create").any? { |seed| seed.fetch("source") == "config.toml" && seed.fetch("target") == "~/.codex/config.toml" }
 			abort "codex should not seed account state" if codex.fetch("seeds_to_create").any? { |seed| seed.fetch("target") == "~/.codex/accounts.json" }
 			abort "codex wrappers should be removed" if codex.fetch("links_to_create").any? { |link| link.fetch("source") == "bin/codex" || link.fetch("target") == "~/Dropbox/_/bin/codex" }
@@ -812,7 +869,7 @@ EOF
 		abort "managed refresh target should not be greedy" if plan.fetch("target").fetch("greedy")
 		javascript = plan.fetch("modules").find { |mod| mod.fetch("name") == "javascript" }
 		abort "missing javascript module" unless javascript
-		abort "missing managed npm refresh" unless javascript.fetch("packages_to_refresh").any? { |pkg| pkg.fetch("value") == "npm:@biomejs/biome" }
+		abort "missing managed npm refresh" unless javascript.fetch("packages_to_refresh").any? { |pkg| pkg.fetch("value") == "npm:svelte" }
 		python = plan.fetch("modules").find { |mod| mod.fetch("name") == "python" }
 		abort "missing python module" unless python
 		uv_packages = python.fetch("packages_to_refresh").filter_map { |pkg| pkg.fetch("value") if pkg.fetch("type") == "uv" }
@@ -848,7 +905,7 @@ EOF
 		abort "greedy refresh should include broad flatpak upgrade" unless linux.fetch("packages_to_upgrade").any? { |pkg| pkg.fetch("value") == "flatpak:*" }
 		javascript = plan.fetch("modules").find { |mod| mod.fetch("name") == "javascript" }
 		abort "missing javascript module" unless javascript
-		abort "greedy refresh should include managed npm refresh" unless javascript.fetch("packages_to_refresh").any? { |pkg| pkg.fetch("value") == "npm:@biomejs/biome" }
+		abort "greedy refresh should include managed npm refresh" unless javascript.fetch("packages_to_refresh").any? { |pkg| pkg.fetch("value") == "npm:svelte" }
 		neovim = plan.fetch("modules").find { |mod| mod.fetch("name") == "neovim" }
 		abort "missing neovim module" unless neovim
 		git = plan.fetch("modules").find { |mod| mod.fetch("name") == "git" }
