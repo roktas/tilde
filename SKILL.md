@@ -23,6 +23,12 @@ When existing docs, code, habits, or memory conflict with `references/specificat
 
 ## Agent Quickstart
 
+On a PFHS host, use `tilde_repo` from target-local `status --format shell` as the sole source repository. Generate
+one plan on that host with `plan --repo "$tilde_repo"`. Use the target host, platform, level, and mode reported by
+status. Preflight reports this repository under `repositories.source`. After a successful apply, make sure that
+`tilde_applied_commit` matches the full Git commit of the target source. The public/private workflow below applies
+to hosts that still have legacy bindings during the transition.
+
 When the user invokes a Tilde prompt such as `/tilde <command> [target] [qualifiers...]`:
 
 1. For nontrivial work, read `references/specification.md` through EOF before acting. Loading this skill or seeing an

@@ -51,6 +51,10 @@ all:
 
 ## Model
 
+PFHS hosts use one Git repository. Tilde reads direct modules from its committed `etc/` tree. After a successful
+apply, Tilde records the repository and applied commit in `state.yml`. During cutover, Tilde can use the two earlier
+applied commits to identify the links that it already manages.
+
 Tilde derives desired state from the current committed public/private home repositories and targeted live checks.
 Runtime state must not become desired state.
 

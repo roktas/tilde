@@ -454,6 +454,99 @@ write_skill_refresh_plan() {
 # Main
 # ------------------------------------------------------------------------------------------------------------------------
 
+test_source_cutover() {
+	local tilde=$1
+	local host=$2
+	local fixture=$3
+
+	local commit platform role
+	local state_dir=$fixture/state
+	local target_home=$fixture/home
+	local source_repo=$fixture/home/source
+	local plan=$fixture/source.json
+	local result=$fixture/result.json
+	local applied=$fixture/state/tilde/state.yml
+	local -a anchors=()
+
+	mkdir -p "$state_dir/tilde" "$source_repo/etc/links" "$target_home/links"
+	platform=linux
+	[[ $(uname -s) != Darwin ]] || platform=macos
+	for role in public private; do
+		mkdir -p "$target_home/$role/links"
+		cat >"$target_home/$role/AGENTS.md" <<-EOF
+		---
+		tilde:
+		  protocol: tilde/v1
+		  role: $role
+		---
+		EOF
+		cat >"$target_home/$role/links/README.md" <<-EOF
+		---
+		all:
+		  links:
+		    data: ~/links/$role
+		---
+		EOF
+		touch "$target_home/$role/links/data" "$source_repo/etc/links/$role"
+		git -C "$target_home/$role" init -q
+		git -C "$target_home/$role" add AGENTS.md links
+		git -C "$target_home/$role" -c user.name=Test -c user.email=test@example.invalid commit -qm "Initialize $role"
+		commit=$(git -C "$target_home/$role" rev-parse HEAD)
+		anchors+=("  $role: $commit")
+	done
+	cat >"$applied" <<-EOF
+	protocol: tilde/v1
+	public: $target_home/public
+	private: $target_home/private
+	applied:
+	  level: normal
+	  platform: $platform
+	${anchors[0]}
+	${anchors[1]}
+	EOF
+	cat >"$source_repo/etc/links/README.md" <<-'EOF'
+	---
+	all:
+	  links:
+	    public: ~/links/public
+	    private: ~/links/private
+	---
+	EOF
+	git -C "$source_repo" init -q
+	git -C "$source_repo" add etc
+	git -C "$source_repo" -c user.name=Test -c user.email=test@example.invalid commit -qm 'Initialize source'
+	ln -s "$target_home/public/links/data" "$target_home/links/public"
+	ln -s "$target_home/public/links/data" "$target_home/links/private"
+
+	HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" plan --repo "$source_repo" --mode repair --host "$host" >"$plan"
+	if HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" apply --plan "$plan" >"$result"; then
+		abort "expected migration to preserve a conflicting symlink"
+	fi
+	[[ $(readlink "$target_home/links/private") = "$target_home/public/links/data" ]] || abort "migration replaced an unmanaged symlink"
+	grep -Fqx 'protocol: tilde/v1' "$applied"
+	rm -- "$target_home/links/private"
+	ln -s "$target_home/private/links/data" "$target_home/links/private"
+
+	HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" apply --plan "$plan" >"$result"
+	for role in public private; do
+		[[ $(readlink "$target_home/links/$role") = "$source_repo/etc/links/$role" ]] || abort "migration left an old $role link"
+	done
+	commit=$(git -C "$source_repo" rev-parse HEAD)
+	HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" status --format json --state-dir "$state_dir/tilde" |
+		ruby -rjson -e '
+			status = JSON.parse(STDIN.read)
+			abort "wrong applied source" unless status.dig("state", "applied", "source") == ARGV.fetch(0)
+			abort "wrong source checkout" unless ARGV.fetch(0).start_with?(status.dig("repositories", "source", "head"))
+		' "$commit"
+
+	HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" plan --repo "$source_repo" --mode repair --host "$host" >"$plan"
+	HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" apply --plan "$plan" >"$result"
+	ruby -rjson -e '
+		result = JSON.parse(File.read(ARGV.fetch(0)))
+		abort "second run changed targets" if result.fetch("results").any? { |action| action.fetch("status") == "changed" }
+	' "$result"
+}
+
 main() {
 	local apply_json
 	local apt_apply_json
@@ -1002,6 +1095,7 @@ EOF
 		abort "apt upgrade should not run after incomplete update" unless commands.length == 1
 	'
 
+	test_source_cutover "$tilde" "$host" "$tmpdir/source-cutover"
 	echo "apply smoke ok"
 }
 

@@ -41,7 +41,7 @@ class Status
   private
 
   def applied_anchors?(applied)
-    %w[public private].any? { |key| !applied[key].to_s.empty? }
+    %w[source public private].any? { |key| !applied[key].to_s.empty? }
   end
 
   def collect
@@ -186,6 +186,7 @@ class Status
     puts("- Applied platform: `#{applied["platform"]}`") if applied["platform"]
     puts("- Applied public commit: `#{applied["public"]}`") if applied["public"]
     puts("- Applied private commit: `#{applied["private"]}`") if applied["private"]
+    puts("- Applied commit: `#{applied["source"]}`") if applied["source"]
   end
 
   def puts_deployment(status)
@@ -335,24 +336,38 @@ class Status
     applied = state.fetch(:applied, {})
     anchors = applied_anchors?(applied)
 
-    {
+    values = {
       "tilde_host" => status.fetch(:host),
       "tilde_state_path" => state.fetch(:path),
       "tilde_state_present" => shell_bool(state.fetch(:present)),
       "tilde_state_has_applied" => shell_bool(anchors),
       "tilde_update_mode" => anchors ? "refresh" : "repair",
+      "tilde_level" => shell_level(applied),
+      "tilde_platform" => shell_platform(applied)
+    }
+    if state[:protocol] == "tilde/v2"
+      return values.merge(
+        "tilde_repo" => repo_shell_path(status, :source),
+        "tilde_applied_commit" => applied["source"],
+        "tilde_head" => status.dig(:repositories, :source, :head)
+      )
+    end
+
+    values.merge(
       "tilde_public_repo" => repo_shell_path(status, :public),
       "tilde_private_repo" => repo_shell_path(status, :private),
-      "tilde_level" => shell_level(applied),
-      "tilde_platform" => shell_platform(applied),
       "tilde_applied_public" => applied["public"],
       "tilde_applied_private" => applied["private"],
       "tilde_public_head" => status.dig(:repositories, :public, :head),
       "tilde_private_head" => status.dig(:repositories, :private, :head)
-    }
+    )
   end
 
   def repository_summary(state)
+    if state && state["protocol"] == "tilde/v2"
+      return {source: repo_summary("source", configured_path(nil, state["source"]))}
+    end
+
     {
       public: repo_summary("public", configured_path(@public, state && state["public"])),
       private: repo_summary("private", configured_path(@private, state && state["private"]))
@@ -367,15 +382,18 @@ class Status
     return {present: false, path: display_path(state_path)} unless state_path.file?
     return {present: true, path: display_path(state_path), error: state.fetch("_error")} if state_error?(state)
 
-    {
+    summary = {
       present: true,
       path: display_path(state_path),
       protocol: state["protocol"],
       skill: state["skill"],
-      public: state["public"],
-      private: state["private"],
       applied: state["applied"].is_a?(Hash) ? state["applied"] : {}
     }
+    if state["protocol"] == "tilde/v2"
+      summary.merge(source: state["source"])
+    else
+      summary.merge(public: state["public"], private: state["private"])
+    end
   end
 
   def state_error?(state)
@@ -396,6 +414,7 @@ class Status
     puts("- Skill: `#{state[:skill]}`") if state[:skill]
     puts("- Public binding: `#{state[:public]}`") if state[:public]
     puts("- Private binding: `#{state[:private]}`") if state[:private]
+    puts("- Source binding: `#{state[:source]}`") if state[:source]
     puts_applied(state.fetch(:applied, {}))
   end
 

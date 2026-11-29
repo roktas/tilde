@@ -63,6 +63,7 @@ main() {
 	local private=
 	local public=
 	local repo
+	local source_repo
 	local tmpdir=
 	local -a apply_args=()
 	local -a plan_args=()
@@ -141,6 +142,11 @@ main() {
 			;;
 		esac
 	done
+
+	if ((${#repos[@]} == 0)) && [[ -z $public && -z $private ]]; then
+		source_repo=$(configured_repo source)
+		[[ -z $source_repo ]] || repos+=("$source_repo")
+	fi
 
 	if ((${#repos[@]} == 0)); then
 		public=${public:-$(configured_repo public)}

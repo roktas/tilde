@@ -39,6 +39,28 @@ desired manifest + targeted live facts -> actions/results
 
 ## 3. Persistent State
 
+### PFHS source
+
+The PFHS source is one Git checkout. Tilde reads modules from the committed `etc/` tree of that repository.
+Repository-local fan-in uses the same Git commit. A successful apply records one source binding and one applied commit.
+
+```yaml
+protocol: tilde/v2
+skill: ~/.agents/skills/tilde
+source: ~/Dropbox
+applied:
+  level: normal
+  platform: linux
+  source: abc123
+```
+
+During cutover from `tilde/v1`, use each old binding and applied commit to read its earlier link declarations.
+Check the recorded state under the host-local lock before applying the plan. If a live link matches an earlier
+declaration, replace it atomically. Leave conflicting targets in place. Write the new state only after all required
+actions succeed. Keep the legacy sources until the rollback need ends.
+
+### Legacy state
+
 Tilde keeps exactly one persistent state file:
 
 ```text

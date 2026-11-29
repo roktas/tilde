@@ -29,7 +29,7 @@ class Apply
   PLAN_SCHEMA = "tilde.plan/v1"
   STALE_LOCK_SECONDS = 3 * 60 * 60
   RESULT_OK = %w[ok changed unchanged removed skipped ignored].freeze
-  ROLES = %w[public private].freeze
+  ROLES = %w[source public private].freeze
   ROLE_ORDER = {
     "public" => 0,
     "private" => 1
@@ -153,6 +153,8 @@ class Apply
     validate!
     prepare_state
     acquire_lock
+    @state = read_state
+    validate_source_state! if source_plan
     apply_actions
     write_state if advance_anchors?
     puts(JSON.pretty_generate(@apply))
@@ -561,12 +563,32 @@ class Apply
   def execute_link(action)
     target = expand_target(action.fetch("target"))
     value = action.fetch("link_value")
-    return action_result(action, "unchanged") if target.symlink? && File.readlink(target.to_s) == value
+    if target.symlink?
+      actual = File.readlink(target.to_s)
+      return action_result(action, "unchanged") if actual == value
+      if source_plan && action.fetch("previous_link_values", []).include?(actual)
+        return replace_managed_link(action, target, value, actual)
+      end
+    end
 
     return action_result(action, "conflict", {"reason" => "link target differs"}) if target.exist? || target.symlink?
 
     FileUtils.mkdir_p(target.dirname)
     File.symlink(value, target.to_s)
+    action_result(action, "changed")
+  end
+
+  def replace_managed_link(action, target, value, previous_value)
+    Dir.mktmpdir(".tilde-link-", target.dirname.to_s) do |dir|
+      link = File.join(dir, "link")
+      File.symlink(value, link)
+      unless target.symlink? && File.readlink(target.to_s) == previous_value
+        return action_result(action, "conflict", {"reason" => "managed link changed"})
+      end
+
+      File.rename(link, target.to_s)
+    end
+
     action_result(action, "changed")
   end
 
@@ -1142,6 +1164,8 @@ class Apply
   end
 
   def advance_anchors?
+    return false if @plans.any? { |plan| plan.fetch("repository").fetch("dirty") }
+
     target.fetch("converges", %w[apply repair].include?(target.fetch("mode"))) &&
       @apply.fetch(:completed) &&
       @apply.fetch(:results).all? { |result| RESULT_OK.include?(result.fetch(:status)) }
@@ -1200,7 +1224,6 @@ class Apply
     @state_path = @state_root.join("state.yml")
     @lock_path = @state_root.join("lock")
     FileUtils.mkdir_p(@state_root)
-    @state = read_state
     @apply = init_apply
   end
 
@@ -1514,7 +1537,19 @@ class Apply
       validate_target_match!(plan, first_target)
     end
 
+    raise "source plan must run by itself" if source_plan && @plans.length != 1
+
     validate_host_dir!(first_target)
+  end
+
+  def validate_source_state!
+    if @state_path.file? && !%w[tilde/v1 tilde/v2].include?(@state["protocol"])
+      raise "invalid Tilde state"
+    end
+
+    raise "source state changed after planning" unless @state == (source_plan["state"] || {})
+
+    validate_repositories!
   end
 
   def validate_host_dir!(first_target)
@@ -1537,8 +1572,10 @@ class Apply
   end
 
   def validate_role!(plan, roles)
-    role = plan.fetch("repository").fetch("role")
+    repository = plan.fetch("repository")
+    role = repository.fetch("role")
     raise "unsupported repository role: #{role}" unless ROLES.include?(role)
+    raise "unsupported source protocol" if role == "source" && repository["protocol"] != "tilde/v2"
     raise "duplicate repository role: #{role}" if roles.key?(role)
 
     roles[role] = true
@@ -1605,7 +1642,25 @@ class Apply
     FileUtils.rm_f(temp) if temp&.exist?
   end
 
+  def source_plan
+    @plans.find { |plan| plan.fetch("repository").fetch("role") == "source" }
+  end
+
   def state_hash
+    if source_plan
+      repository = source_plan.fetch("repository")
+      return {
+        "protocol" => "tilde/v2",
+        "skill" => display_path(TILDE_ROOT),
+        "source" => display_path(repository.fetch("path")),
+        "applied" => {
+          "level" => target.fetch("level"),
+          "platform" => target.fetch("platform"),
+          "source" => repository.fetch("commit")
+        }
+      }
+    end
+
     {
       "protocol" => "tilde/v1",
       "skill" => display_path(TILDE_ROOT),

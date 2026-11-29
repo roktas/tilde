@@ -40,6 +40,7 @@ class Plan
   SPECIAL_SECTIONS = ["Prerequisites", "Install", "Post Install", "Configure", "Update", "Notes"].freeze
 
   def initialize(options)
+    @options = options
     @allow_dirty = options.fetch(:allow_dirty)
     @format = options.fetch(:format)
     @host = options[:host] || short_hostname
@@ -49,6 +50,7 @@ class Plan
     @mode = options.fetch(:mode)
     @platform = options[:platform] || detect_platform
     @repo = Pathname.new(options.fetch(:repo)).expand_path
+    @module_root = @repo
   end
 
   def run
@@ -58,7 +60,9 @@ class Plan
     validate_worktree!
 
     @head = git("rev-parse", "HEAD")
+    @module_root = @repo.join("etc") if git("ls-tree", @head, "--", "etc").start_with?("040000 tree ")
     @state = read_state
+    validate_source_state! if source_repo?
     @level = resolved_level
     validate_level!
     validate_refresh_options!
@@ -90,6 +94,16 @@ class Plan
     plan[:plan_id] = plan_id(plan)
 
     @format == "markdown" ? puts_markdown(plan) : puts(JSON.pretty_generate(plan))
+  end
+
+  def applied_links(commit, role:, level:)
+    validate_repo!
+    raise "unexpected legacy repository role: #{role}" unless repo_role == role
+    raise "applied commit is unavailable: #{commit}" unless commit_available?(commit)
+
+    @level = level
+    validate_level!
+    links_at(commit)
   end
 
   private
@@ -273,12 +287,12 @@ class Plan
 
   def current_link_pairs
     ordered_module_dirs.flat_map do |dir|
-      frontmatter, body = frontmatter_and_body(dir.join("README.md"))
+      frontmatter, body = planning_readme(dir)
       next [] unless module_applicable?(frontmatter, body)
 
       config = active_config(frontmatter)
       level = module_level(frontmatter, config)
-      module_name = dir.relative_path_from(@repo).to_s
+      module_name = dir.basename.to_s
       validate_module_level(module_name, level)
       next [] unless level_allowed?(level)
       next [] unless host_allowed?(config)
@@ -515,7 +529,7 @@ class Plan
   end
 
   def module_dirs
-    @repo
+    @module_root
       .children
       .select(&:directory?)
       .reject { |path| ignored_root_dir?(path) }
@@ -711,20 +725,21 @@ class Plan
   end
 
   def previous_link_pairs_at(commit)
-    module_dirs_at(commit).flat_map do |dir|
+    module_dirs_at(commit).flat_map do |name|
+      dir = @module_root.join(name).relative_path_from(@repo).to_s
       readme = readme_at(commit, dir)
       frontmatter, body = frontmatter_and_body_text(readme)
       next [] unless module_applicable?(frontmatter, body)
 
       config = active_config(frontmatter)
       level = module_level(frontmatter, config)
-      validate_module_level(dir, level)
+      validate_module_level(name, level)
       next [] unless level_allowed?(level)
       next [] unless host_allowed?(config)
 
       mod = {
-        id: module_id(dir),
-        name: dir,
+        id: module_id(name),
+        name:,
         phase: module_phase(frontmatter, config),
         repo_role:
       }
@@ -826,12 +841,15 @@ class Plan
   end
 
   def root_readme_dirs_at(commit)
-    git("ls-tree", "-r", "--name-only", commit)
-      .lines(chomp: true)
-      .filter_map { |path| path.end_with?("/README.md") ? File.dirname(path) : nil }
+    prefix = source_repo? ? "etc/" : ""
+    git("ls-tree", "-r", "-z", "--name-only", commit, "--", source_repo? ? "etc/" : ".")
+      .split("\0")
+      .filter_map do |path|
+        name, filename = path.delete_prefix(prefix).split("/", 2)
+        name if filename == "README.md"
+      end
       .sort
       .uniq
-      .reject { |path| path == "." || path.include?("/") }
   end
 
   def platform_module_dirs(dirs)
@@ -909,12 +927,12 @@ class Plan
 
   def planned_module(dir)
     readme = dir.join("README.md")
-    frontmatter, body = frontmatter_and_body(readme)
+    frontmatter, body = planning_readme(dir)
     return nil unless module_applicable?(frontmatter, body)
 
     config = active_config(frontmatter)
     level = module_level(frontmatter, config)
-    module_name = dir.relative_path_from(@repo).to_s
+    module_name = dir.basename.to_s
 
     validate_module_level(module_name, level)
     return nil unless level_allowed?(level)
@@ -955,8 +973,10 @@ class Plan
   end
 
   def ordered_module_dirs
-    platform_dir = @repo.join(@platform)
-    platform_variant_dir = @repo.join("#{@platform}-")
+    return module_dirs_at(@head).map { |name| @module_root.join(name) } unless @allow_dirty
+
+    platform_dir = @module_root.join(@platform)
+    platform_variant_dir = @module_root.join("#{@platform}-")
     dirs = []
     dirs << platform_dir if platform_dir.join("README.md").file?
     dirs << platform_variant_dir if platform_variant_dir.join("README.md").file?
@@ -1020,6 +1040,16 @@ class Plan
       actions << action
     end
 
+    if source_repo?
+      previous = previous_link_actions.group_by { |action| target_path(action.fetch(:target)) }
+      actions.each do |action|
+        next unless action.fetch(:kind) == "link"
+
+        links = previous[target_path(action.fetch(:target))]
+        action[:previous_link_values] = links.map { |link| link.fetch(:link_value) }.uniq if links
+      end
+    end
+
     actions
   end
 
@@ -1056,11 +1086,37 @@ class Plan
   end
 
   def previous_link_actions
+    @previous_link_actions ||= load_previous_link_actions
+  end
+
+  def load_previous_link_actions
+    return legacy_link_actions if source_repo? && @state&.fetch("protocol", nil) == "tilde/v1"
+
     commit = previous_commit
     return [] unless commit && commit_available?(commit)
 
+    links_at(commit)
+  end
+
+  def links_at(commit)
     previous_link_pairs_at(commit).map do |mod, link|
       link_plan_action(mod, link)
+    end
+  end
+
+  def legacy_link_actions
+    applied = @state.fetch("applied", {})
+    %w[public private].flat_map do |role|
+      commit = applied[role]
+      next [] unless commit
+
+      raise "legacy applied platform differs" unless applied["platform"] == @platform
+      raise "invalid legacy applied commit" unless /\A[0-9a-f]{7,64}\z/.match?(commit)
+
+      repo = Pathname.new(@state.fetch(role)).expand_path
+      raise "legacy repository escapes home: #{repo}" unless path_inside?(repo, Pathname.new(Dir.home))
+
+      self.class.new(@options.merge(repo: repo)).applied_links(commit, role:, level: applied.fetch("level"))
     end
   end
 
@@ -1149,10 +1205,10 @@ class Plan
   end
 
   def repository_identity
-    tilde = tilde_frontmatter(@repo.join("AGENTS.md"))
+    protocol = source_repo? ? "tilde/v2" : tilde_frontmatter(@repo.join("AGENTS.md"))["protocol"]
     {
-      protocol: tilde["protocol"],
-      role: tilde["role"],
+      protocol:,
+      role: repo_role,
       path: @repo.to_s,
       branch: current_branch,
       commit: @head,
@@ -1161,7 +1217,19 @@ class Plan
   end
 
   def repo_role
-    @repo_role ||= tilde_frontmatter(@repo.join("AGENTS.md"))["role"] || "unknown"
+    @repo_role ||= source_repo? ? "source" : (tilde_frontmatter(@repo.join("AGENTS.md"))["role"] || "unknown")
+  end
+
+  def source_repo? = @module_root != @repo
+
+  def validate_source_state!
+    return unless state_path.file?
+
+    raise "invalid Tilde state" unless @state && %w[tilde/v1 tilde/v2].include?(@state["protocol"])
+    return unless @state["protocol"] == "tilde/v2"
+
+    binding = @state["source"]
+    raise "source repository differs from Tilde state" unless binding && Pathname.new(binding).expand_path == @repo
   end
 
   def link_source_path(dir, source)
@@ -1204,11 +1272,21 @@ class Plan
     git("show", "#{commit}:#{dir}/README.md")
   end
 
+  def planning_readme(dir)
+    return frontmatter_and_body(dir.join("README.md")) if @allow_dirty
+
+    frontmatter_and_body_text(readme_at(@head, dir.relative_path_from(@repo)))
+  end
+
   def stale_link_actions(modules)
     current = current_link_action_keys
+    if source_repo?
+      current_targets = current.keys.map { |target, _value| target_path(target) }.to_h { |target| [target, true] }
+    end
 
     previous = previous_link_actions.filter_map do |action|
       next if current.include?(link_action_key(action))
+      next if current_targets&.key?(target_path(action.fetch(:target)))
 
       stale_link_action(action)
     end
@@ -1528,6 +1606,9 @@ class Plan
 
   def validate_repo!
     raise "Not a directory: #{@repo}" unless @repo.directory?
+    unless Pathname.new(git("rev-parse", "--show-toplevel")).realpath == @repo.realpath
+      raise "Not a repository root: #{@repo}"
+    end
   end
 
   def validate_worktree!

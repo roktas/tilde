@@ -167,10 +167,14 @@ class Doctor
   end
 
   def repository_findings(state)
-    repositories = {
-      "public" => configured_path(@public, state["public"]),
-      "private" => configured_path(@private, state["private"])
-    }
+    repositories = if state["protocol"] == "tilde/v2"
+      {"source" => configured_path(nil, state["source"])}
+    else
+      {
+        "public" => configured_path(@public, state["public"]),
+        "private" => configured_path(@private, state["private"])
+      }
+    end
 
     repositories.filter_map do |label, path|
       repository_finding(label, path, applied_commit(state, label))
@@ -227,8 +231,12 @@ class Doctor
 
   def valid_state_findings(state)
     findings = []
-    unless state["protocol"] == "tilde/v1"
+    unless %w[tilde/v1 tilde/v2].include?(state["protocol"])
       findings << issue("state", state_path, ["unexpected protocol: #{state["protocol"] || "missing"}"])
+    end
+
+    if state["protocol"] == "tilde/v2" && state["source"].to_s.empty?
+      findings << issue("state", state_path, ["missing source binding"])
     end
 
     findings << issue("state", state_path, ["missing applied anchors"]) unless state["applied"].is_a?(Hash)

@@ -268,7 +268,7 @@ repo_probe() {
 selected_backend() {
 	path=$(expand_path "$1")
 	case $path in
-	"$HOME"/Dropbox/*)
+	"$HOME"/Dropbox | "$HOME"/Dropbox/*)
 		printf 'dropbox'
 		;;
 	"$HOME"/.local/src/*)
@@ -345,7 +345,13 @@ else
 	emit runtime_git false
 fi
 
+state=$HOME/.local/state/tilde/state.yml
+state_source=
+[ ! -r "$state" ] || state_source=$(read_state_value source "$state")
 dropbox_runtime=$HOME/Dropbox/tilde
+if [ -n "$state_source" ] && [ "$(selected_backend "$state_source")" = dropbox ]; then
+	dropbox_runtime=$HOME/Dropbox/src/tilde
+fi
 emit dropbox_runtime_path "$(display_path "$dropbox_runtime")"
 if [ -e "$dropbox_runtime" ]; then
 	emit dropbox_runtime_exists true
@@ -376,7 +382,6 @@ else
 	emit runtime_dropbox_link false
 fi
 
-state=$HOME/.local/state/tilde/state.yml
 emit state_path "$(display_path "$state")"
 if [ -r "$state" ]; then
 	emit state_present true
@@ -384,6 +389,7 @@ if [ -r "$state" ]; then
 	state_private=$(read_state_value private "$state")
 	emit state_public "$state_public"
 	emit state_private "$state_private"
+	emit state_source "$state_source"
 	if grep -q '^applied:' "$state"; then
 		emit state_applied true
 	else
@@ -396,26 +402,30 @@ else
 	state_private=
 fi
 
-public=$state_public
-private=$state_private
-if [ -z "$public" ]; then
-	if [ -d "$HOME/Dropbox/home/.git" ]; then
-		public=~/Dropbox/home
-	elif [ -d "$HOME/.local/src/home/.git" ]; then
-		public=~/.local/src/home
+if [ -n "$state_source" ]; then
+	emit backend "$(selected_backend "$state_source")"
+	repo_probe source "$state_source"
+else
+	public=$state_public
+	private=$state_private
+	if [ -z "$public" ]; then
+		if [ -d "$HOME/Dropbox/home/.git" ]; then
+			public=~/Dropbox/home
+		elif [ -d "$HOME/.local/src/home/.git" ]; then
+			public=~/.local/src/home
+		fi
 	fi
-fi
-if [ -z "$private" ]; then
-	if [ -d "$HOME/Dropbox/home-/.git" ]; then
-		private=~/Dropbox/home-
-	elif [ -d "$HOME/.local/src/home-/.git" ]; then
-		private=~/.local/src/home-
+	if [ -z "$private" ]; then
+		if [ -d "$HOME/Dropbox/home-/.git" ]; then
+			private=~/Dropbox/home-
+		elif [ -d "$HOME/.local/src/home-/.git" ]; then
+			private=~/.local/src/home-
+		fi
 	fi
+	emit backend "$(selected_backend "$public")"
+	repo_probe public "$public"
+	repo_probe private "$private"
 fi
-
-emit backend "$(selected_backend "$public")"
-repo_probe public "$public"
-repo_probe private "$private"
 
 if command -v sudo >/dev/null 2>&1; then
 	if sudo -n true >/dev/null 2>&1; then
@@ -559,12 +569,12 @@ data = {
     "present" => bool.call("state_present"),
     "public" => raw["state_public"],
     "private" => raw["state_private"],
+    "source" => raw["state_source"],
     "applied" => bool.call("state_applied")
   }.compact,
-  "repositories" => {
-    "public" => repo.call("public"),
-    "private" => repo.call("private")
-  },
+  "repositories" => (raw["state_source"].to_s.empty? ?
+    {"public" => repo.call("public"), "private" => repo.call("private")} :
+    {"source" => repo.call("source")}),
   "sudo" => {
     "noninteractive" => bool.call("sudo_noninteractive"),
     "apt" => bool.call("sudo_apt"),

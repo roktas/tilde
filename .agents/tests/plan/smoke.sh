@@ -783,9 +783,9 @@ printf 'configure\n'
 EOF
 
 	"$tilde" plan --repo "$repo" --allow-dirty --mode align --platform linux --host smoke >"$align_plan_json"
-	"$tilde" plan --repo "$repo" --mode refresh --platform linux --host smoke >"$refresh_plan_json"
-	"$tilde" plan --repo "$repo" --mode refresh --managed --platform linux --host smoke >"$managed_plan_json"
-	"$tilde" plan --repo "$repo" --mode refresh --greedy --platform linux --host smoke >"$greedy_plan_json"
+	"$tilde" plan --repo "$repo" --allow-dirty --mode refresh --platform linux --host smoke >"$refresh_plan_json"
+	"$tilde" plan --repo "$repo" --allow-dirty --mode refresh --managed --platform linux --host smoke >"$managed_plan_json"
+	"$tilde" plan --repo "$repo" --allow-dirty --mode refresh --greedy --platform linux --host smoke >"$greedy_plan_json"
 	if "$tilde" plan --repo "$repo" --mode upgrade --platform linux --host smoke >"$invalid_plan_json" 2>"$invalid_greedy_err"; then
 		abort "expected removed upgrade mode to fail"
 	fi
