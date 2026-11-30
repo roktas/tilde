@@ -4,11 +4,6 @@ set -Eeuo pipefail
 [[ -z ${TRACE:-} ]] || set -x
 unset CDPATH
 
-cleanup_extra_module=
-cleanup_platform_module=
-cleanup_refresh_module=
-cleanup_repair_repo=
-cleanup_target_module=
 cleanup_tmpdir=
 
 abort() {
@@ -25,8 +20,6 @@ warn() {
 # ------------------------------------------------------------------------------------------------------------------------
 
 cleanup() {
-	rm -rf "$cleanup_extra_module" "$cleanup_platform_module" "$cleanup_refresh_module" "$cleanup_target_module"
-	[[ -z $cleanup_repair_repo ]] || rm -rf "$cleanup_repair_repo"
 	[[ -z $cleanup_tmpdir ]] || rm -rf "$cleanup_tmpdir"
 }
 
@@ -53,15 +46,11 @@ main() {
 	local invalid_greedy_err
 	local macos_plan_json
 	local managed_plan_json
+	local modules
 	local normal_plan_json
 	local platform_module
 	local plan_impl
 	local plan_json
-	local private_extra_plan_json
-	local private_macos_extra_plan_json
-	local private_macos_plan_json
-	local private_plan_json
-	local private_repo
 	local refresh_plan_json
 	local refresh_module
 	local repair_home
@@ -81,27 +70,90 @@ main() {
 	skill_root=$(cd -- "$script_dir/../../.." >/dev/null && pwd)
 	tilde=$skill_root/bin/tilde
 	plan_impl=$skill_root/libexec/plan
-	repo=${REPO_ROOT:-$(cd -- "$skill_root/../home" >/dev/null && pwd)}
-	private_repo=${PRIVATE_REPO_ROOT:-}
-	if [[ -z $private_repo && -d $repo/../home- ]]; then
-		private_repo=$(cd -- "$repo/../home-" >/dev/null && pwd)
-	fi
-	extra_module=$repo/zz-extra-smoke
-	platform_module=$repo/zz-platform-smoke
-	refresh_module=$repo/zz-refresh-smoke
-	target_module=$repo/zz-target-smoke
-	cleanup_extra_module=$extra_module
-	cleanup_platform_module=$platform_module
-	cleanup_refresh_module=$refresh_module
-	cleanup_target_module=$target_module
 
 	trap cleanup EXIT HUP INT QUIT TERM
-
-	cd "$repo"
-
 	tmpdir=$(mktemp -d)
 	cleanup_tmpdir=$tmpdir
 	export XDG_STATE_HOME=$tmpdir/state
+	repo=$tmpdir/source
+	modules=$repo/etc
+	extra_module=$modules/zz-extra-smoke
+	platform_module=$modules/zz-platform-smoke
+	refresh_module=$modules/zz-refresh-smoke
+	target_module=$modules/zz-target-smoke
+
+	mkdir -p "$modules"/{all,git/bin,javascript,linux,linux-,mc/skins,neovim,python}
+	cat >"$modules/linux/README.md" <<'EOF'
+# Linux
+
+## Install
+
+```bash
+true
+```
+EOF
+	cat >"$modules/linux-/README.md" <<'EOF'
+---
+all:
+  level: extra
+linux:
+  packages: [flatpak:org.example.App]
+---
+EOF
+	cat >"$modules/all/README.md" <<'EOF'
+---
+all:
+  packages: [brew:zoxide]
+---
+EOF
+	cat >"$modules/git/README.md" <<'EOF'
+---
+all:
+  packages: [brew:git]
+  links:
+    config: ~/.config/git/config
+    bin/: ~/.local/bin
+---
+EOF
+	touch "$modules/git/config" "$modules/git/bin/tool"
+	cat >"$modules/mc/README.md" <<'EOF'
+---
+all:
+  seeds:
+    mc.ini: ~/.config/mc/ini
+  copies:
+    skins: ~/.local/share/mc/skins
+---
+EOF
+	touch "$modules/mc/mc.ini" "$modules/mc/skins/example"
+	cat >"$modules/javascript/README.md" <<'EOF'
+---
+all:
+  packages: [npm:svelte]
+---
+EOF
+	cat >"$modules/python/README.md" <<'EOF'
+---
+all:
+  packages: [uv:pyyaml, uv:rich]
+---
+EOF
+	cat >"$modules/neovim/README.md" <<'EOF'
+---
+all:
+  packages: [brew:neovim]
+---
+
+## Update
+
+```bash
+true
+```
+EOF
+	git -C "$repo" init -q
+	git -C "$repo" add etc
+	git -C "$repo" -c user.name=Test -c user.email=test@example.invalid commit -qm 'Initialize source'
+
 	align_plan_json=$tmpdir/align-plan.json
 	align_state_plan_json=$tmpdir/align-state-plan.json
 	dirty_plan_err=$tmpdir/dirty-plan.err
@@ -117,10 +169,6 @@ main() {
 	managed_plan_json=$tmpdir/managed-plan.json
 	normal_plan_json=$tmpdir/normal-plan.json
 	plan_json=$tmpdir/plan.json
-	private_extra_plan_json=$tmpdir/private-extra-plan.json
-	private_macos_extra_plan_json=$tmpdir/private-macos-extra-plan.json
-	private_macos_plan_json=$tmpdir/private-macos-plan.json
-	private_plan_json=$tmpdir/private-plan.json
 	refresh_plan_json=$tmpdir/refresh-plan.json
 	repair_plan_json=$tmpdir/repair-plan.json
 	state_skip_plan_json=$tmpdir/state-skip-plan.json
@@ -129,8 +177,6 @@ main() {
 
 	export GIT_CONFIG_GLOBAL=${GIT_CONFIG_GLOBAL:-$tmpdir/gitconfig}
 
-	git config --global --add safe.directory "$repo"
-	[[ -z $private_repo ]] || git config --global --add safe.directory "$private_repo"
 
 	ruby -c "$plan_impl"
 
@@ -279,7 +325,7 @@ EOF
 		plan = JSON.parse(File.read(ENV.fetch("PLAN_JSON")))
 		abort "wrong schema" unless plan.fetch("schema") == "tilde.plan/v1"
 		abort "missing plan id" unless plan.fetch("plan_id").start_with?("sha256:")
-		abort "wrong repository role" unless plan.fetch("repository").fetch("role") == "public"
+		abort "wrong repository role" unless plan.fetch("repository").fetch("role") == "source"
 		abort "wrong target host" unless plan.fetch("target").fetch("host") == "smoke"
 		abort "wrong target platform" unless plan.fetch("target").fetch("platform") == "linux"
 		actions = plan.fetch("actions")
@@ -288,87 +334,42 @@ EOF
 		abort "action ids should be unique" unless ids.uniq == ids
 		abort "actions should use role-qualified module ids" unless actions.all? { |action| action.fetch("module_id") == "core" || action.fetch("module_id").include?("/") }
 		abort "home-entrypoint action kind leaked" if actions.any? { |action| action.fetch("kind") == "home-entrypoint" }
-		abort "missing linux install section action" unless actions.any? { |action| action.fetch("kind") == "section" && action.fetch("module_id") == "public/linux" && action.fetch("name") == "Install" && action.fetch("bash_only") == true }
-		agents_action = actions.find { |action| action.fetch("kind") == "link" && action.fetch("module_id") == "public/agents" && action.fetch("target") == "~/.agents/AGENTS.md" }
-		abort "missing agents link action" unless agents_action
-		expected_agents_source = File.expand_path("../ajans/agents/AGENTS.md", plan.fetch("repo"))
-		abort "agents link should use the sibling Ajans checkout" unless agents_action.fetch("source_path") == expected_agents_source
-		abort "agents link should be external to the home data repo" unless agents_action.fetch("source_external")
-		abort "agents link should be direct" unless agents_action.fetch("link_value") == expected_agents_source
+		abort "missing linux install section action" unless actions.any? { |action| action.fetch("kind") == "section" && action.fetch("module_id") == "source/linux" && action.fetch("name") == "Install" && action.fetch("bash_only") == true }
 		abort "wrong mode" unless plan.fetch("mode") == "apply"
 		abort "wrong level" unless plan.fetch("level") == "normal"
 		abort "wrong platform" unless plan.fetch("platform") == "linux"
 		core_entrypoints = plan.fetch("core").fetch("home_entrypoints_to_write")
-		home_entrypoint_linked = plan.fetch("modules").any? { |mod| mod.fetch("links_to_create").any? { |link| link.fetch("target") == "~/AGENTS.md" } }
-		abort "core should not create home entrypoint symlink actions" unless plan.fetch("core").fetch("links_to_create").empty?
-		if home_entrypoint_linked
-			abort "module-owned home entrypoint should suppress fallback" unless core_entrypoints.empty?
-		elsif core_entrypoints.empty?
-			# Companion-owned home entrypoints are checked by a focused fixture below.
-		else
-			abort "missing fallback home entrypoint" unless core_entrypoints.any? { |entrypoint| entrypoint.fetch("source") == "assets/AGENTS.md" && entrypoint.fetch("target") == "~/AGENTS.md" && entrypoint.fetch("strategy") == "write-fallback-file" }
-			abort "missing fallback entrypoint action" unless actions.any? { |action| action.fetch("kind") == "entrypoint" && action.fetch("module_id") == "core" && action.fetch("target") == "~/AGENTS.md" }
-		end
+		abort "missing fallback home entrypoint" unless core_entrypoints.any? { |entrypoint| entrypoint.fetch("target") == "~/AGENTS.md" && entrypoint.fetch("strategy") == "write-fallback-file" }
+		abort "missing fallback entrypoint action" unless actions.any? { |action| action.fetch("kind") == "entrypoint" && action.fetch("module_id") == "core" && action.fetch("target") == "~/AGENTS.md" }
 		linux = plan.fetch("modules").find { |mod| mod.fetch("name") == "linux" }
 		abort "missing linux platform module" unless linux
-		abort "wrong linux module id" unless linux.fetch("id") == "public/linux"
+		abort "wrong linux module id" unless linux.fetch("id") == "source/linux"
 		abort "linux platform module should be first" unless plan.fetch("modules").first.fetch("name") == "linux"
 		abort "missing linux install section" unless linux.fetch("special_sections").key?("Install")
 		all = plan.fetch("modules").find { |mod| mod.fetch("name") == "all" }
 		abort "missing shared baseline module" unless all
 		abort "shared baseline should install shared shell tools" unless all.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "brew:zoxide" }
-		misc = plan.fetch("modules").find { |mod| mod.fetch("name") == "misc" }
-		abort "missing misc module" unless misc
-		abort "misc module should run alphabetically" unless plan.fetch("modules").map { |mod| mod.fetch("name") }.index("misc") > plan.fetch("modules").map { |mod| mod.fetch("name") }.index("markdown")
-		chrome = plan.fetch("modules").find { |mod| mod.fetch("name") == "chrome" }
-		abort "missing chrome module" unless chrome
-		abort "missing chrome linux install section" unless chrome.fetch("special_sections").dig("Install", "body").include?("google-chrome-beta")
-		abort "chrome linux plan should not install macos cask" unless chrome.fetch("packages_to_install").empty?
-		abort "linux dash variant should not be planned at normal level" if plan.fetch("modules").any? { |mod| mod.fetch("name") == "linux-" }
-		agents = plan.fetch("modules").find { |mod| mod.fetch("name") == "agents" }
-		abort "missing agents module" unless agents
-		abort "agents should default to normal level" unless agents.fetch("level") == "normal"
-		abort "agents should install shared agent tools" unless agents.fetch("packages_to_install").map { |pkg| pkg.fetch("value") }.sort == %w[brew:ecylmz/tap/cx brew:playwright-cli brew:rtk]
-		configure = agents.fetch("special_sections").fetch("Configure").fetch("body")
-		abort "agents should install SimpleEnglish with npx" unless configure.include?("npx -y skills add AminBlg/SimpleEnglish")
-		abort "agents should skip SimpleEnglish without npx" unless configure.include?("if ! command -v npx")
-		abort "agents should configure shared agent tools" unless agents.fetch("special_sections").key?("Configure")
-		abort "agents should not own the home entrypoint" if agents.fetch("links_to_create").any? { |link| link.fetch("target") == "~/AGENTS.md" }
-		abort "agents should link shared instructions under ~/.agents" unless agents.fetch("links_to_create").any? { |link| link.fetch("target") == "~/.agents/AGENTS.md" }
-		abort "agents should not link the SimpleEnglish repository" if agents.fetch("links_to_create").any? { |link| link.fetch("target") == "~/.agents/skills/simple-english" }
-		bash_link = agents.fetch("links_to_create").find { |link| link.fetch("target") == "~/.agents/skills/bash" }
-		abort "agents should expose the Ajans bash skill" unless bash_link
-		abort "agents bash link should use the sibling checkout" unless bash_link.fetch("source") == "../../ajans/skills/bash"
-		abort "agents bash link should be external to the home data repo" unless bash_link.fetch("source_external")
-		abort "agents should not expose the tilde control plane" if agents.fetch("links_to_create").any? { |link| link.fetch("target") == "~/.agents/skills/tilde" }
-		abort "agents should not expose system skills globally" if agents.fetch("links_to_create").any? { |link| link.fetch("target").include?("/.system") }
-		abort "agents module should not contain skill fixtures" if File.exist?("agents/skills")
-		abort "agents TILDE alias should be removed" if File.exist?("agents/TILDE.md")
-		abort "agents- module should be removed" if plan.fetch("modules").any? { |mod| mod.fetch("name") == "agents-" }
-		abort "codex should be a private module" if plan.fetch("modules").any? { |mod| mod.fetch("name") == "codex" }
-		abort "opencode should be a private module" if plan.fetch("modules").any? { |mod| mod.fetch("name") == "opencode" }
 		git = plan.fetch("modules").find { |mod| mod.fetch("name") == "git" }
 		abort "missing git module" unless git
 		abort "git should not be virtual" unless git.fetch("virtual") == false
 		abort "missing brew:git" unless git.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "brew:git" }
 		abort "missing git config link" unless git.fetch("links_to_create").any? { |link| link.fetch("target") == "~/.config/git/config" }
-		abort "missing git bin fan-in link" unless git.fetch("links_to_create").any? { |link| link.fetch("source") == "bin/git-renew" && link.fetch("target") == "~/.local/bin/git-renew" && link.fetch("fan_in") == true }
+		abort "missing git bin fan-in link" unless git.fetch("links_to_create").any? { |link| link.fetch("source") == "bin/tool" && link.fetch("target") == "~/.local/bin/tool" && link.fetch("fan_in") == true }
 		mc = plan.fetch("modules").find { |mod| mod.fetch("name") == "mc" }
 		abort "missing mc module" unless mc
 		abort "missing mc.ini seed" unless mc.fetch("seeds_to_create").any? { |seed| seed.fetch("target") == "~/.config/mc/ini" }
 		abort "missing mc skins copy" unless mc.fetch("copies_to_create").any? { |copy| copy.fetch("target") == "~/.local/share/mc/skins" }
-		abort "gnome module should not be planned" if plan.fetch("modules").any? { |mod| mod.fetch("name") == "gnome" }
 	'
 
 	head=$(git -C "$repo" rev-parse HEAD)
 	mkdir -p "$XDG_STATE_HOME/tilde"
 	cat >"$XDG_STATE_HOME/tilde/state.yml" <<EOF
-protocol: tilde/v1
-public: $repo
+protocol: tilde/v2
+source: $repo
 applied:
   level: normal
   platform: linux
-  public: $head
+  source: $head
 EOF
 
 	"$tilde" plan --repo "$repo" --allow-dirty --platform linux --host smoke >"$state_skip_plan_json"
@@ -398,12 +399,12 @@ EOF
 	'
 
 	cat >"$XDG_STATE_HOME/tilde/state.yml" <<EOF
-protocol: tilde/v1
-public: $repo
+protocol: tilde/v2
+source: $repo
 applied:
   level: minimal
   platform: linux
-  public: $head
+  source: $head
 EOF
 	"$tilde" plan --repo "$repo" --allow-dirty --platform linux --host smoke >"$stored_level_plan_json"
 	STORED_LEVEL_PLAN_JSON=$stored_level_plan_json ruby -rjson -e '
@@ -414,118 +415,29 @@ EOF
 	'
 	rm -f "$XDG_STATE_HOME/tilde/state.yml"
 
-	if [[ -n $private_repo ]]; then
-		"$tilde" plan --repo "$private_repo" --allow-dirty --platform linux --host newton >"$private_plan_json"
-		"$tilde" plan --repo "$private_repo" --allow-dirty --level extra --platform linux --host newton >"$private_extra_plan_json"
-		"$tilde" plan --repo "$private_repo" --allow-dirty --platform macos --host kant >"$private_macos_plan_json"
-		"$tilde" plan --repo "$private_repo" --allow-dirty --level extra --platform macos --host kant >"$private_macos_extra_plan_json"
-
-		PRIVATE_PLAN_JSON=$private_plan_json PRIVATE_EXTRA_PLAN_JSON=$private_extra_plan_json PRIVATE_MACOS_PLAN_JSON=$private_macos_plan_json PRIVATE_MACOS_EXTRA_PLAN_JSON=$private_macos_extra_plan_json ruby -rjson -e '
-			linux = JSON.parse(File.read(ENV.fetch("PRIVATE_PLAN_JSON")))
-			baseline = linux.fetch("modules").find { |mod| mod.fetch("name") == "linux" }
-			abort "missing private linux baseline" unless baseline
-			abort "private linux baseline should be early" unless baseline.fetch("phase") == "early"
-			abort "private linux baseline should emit early actions" unless linux.fetch("actions").any? { |action| action.fetch("module_id") == "private/linux" && action.fetch("phase") == "early" }
-			abort "linux codex should be extra-only" if linux.fetch("modules").any? { |mod| mod.fetch("name") == "codex" }
-			linux_extra = JSON.parse(File.read(ENV.fetch("PRIVATE_EXTRA_PLAN_JSON")))
-			codex = linux_extra.fetch("modules").find { |mod| mod.fetch("name") == "codex" }
-			abort "missing private codex module" unless codex
-			abort "missing linux codex cask" unless codex.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "cask:codex" }
-			abort "codex should link shared instructions locally" unless codex.fetch("links_to_create").any? { |link| link.fetch("source") == "~/Dropbox/_/var/codex/AGENTS.md" && link.fetch("target") == "~/.codex/AGENTS.md" && link.fetch("source_external") == true }
-			abort "codex should seed local config" unless codex.fetch("seeds_to_create").any? { |seed| seed.fetch("source") == "config.toml" && seed.fetch("target") == "~/.codex/config.toml" }
-			abort "codex should not seed account state" if codex.fetch("seeds_to_create").any? { |seed| seed.fetch("target") == "~/.codex/accounts.json" }
-			abort "codex wrappers should be removed" if codex.fetch("links_to_create").any? { |link| link.fetch("source") == "bin/codex" || link.fetch("target") == "~/Dropbox/_/bin/codex" }
-			abort "codex should link hooks into shared codex state" unless codex.fetch("links_to_create").any? { |link| link.fetch("source") == "hooks/shellcheck" && link.fetch("target") == "~/Dropbox/_/var/codex/hooks/shellcheck" && link.fetch("fan_in") == true }
-			hook_action = linux_extra.fetch("actions").find { |action| action.fetch("kind") == "link" && action.fetch("target") == "~/Dropbox/_/var/codex/hooks/shellcheck" }
-			abort "missing codex hook action" unless hook_action
-			abort "codex hook should use a relative Dropbox link value" unless hook_action.fetch("link_value") == "../../../../home-/codex/hooks/shellcheck"
-			abort "codex should expose shared agent instructions" unless codex.fetch("links_to_create").any? { |link| link.fetch("source") == "~/Dropbox/ajans/agents/AGENTS.md" && link.fetch("target") == "~/Dropbox/_/var/codex/AGENTS.md" && link.fetch("source_external") == true }
-			abort "codex should keep auth host-local" if codex.fetch("links_to_create").any? { |link| link.fetch("source") == "~/Dropbox/_/var/codex/auth.json" || link.fetch("target") == "~/.codex/auth.json" }
-			copilot = linux.fetch("modules").find { |mod| mod.fetch("name") == "copilot" }
-			abort "missing linux copilot module" unless copilot
-			abort "missing linux copilot-cli cask" unless copilot.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "cask:copilot-cli" }
-			abort "linux copilot wrapper should be removed" if copilot.fetch("links_to_create").any? { |link| link.fetch("source") == "bin/copilot" || link.fetch("target") == "~/Dropbox/_/bin/copilot" }
-			abort "copilot should export COPILOT_HOME through environment.d" unless copilot.fetch("links_to_create").any? { |link| link.fetch("source") == "environment.d/copilot.conf" && link.fetch("target") == "~/.config/environment.d/copilot.conf" }
-			abort "copilot should create shared state directory" unless copilot.fetch("directories_to_create").any? { |dir| dir.fetch("target") == "~/Dropbox/_/var/copilot" }
-			abort "copilot should expose shared instructions" unless copilot.fetch("links_to_create").any? { |link| link.fetch("source") == "~/Dropbox/ajans/agents/AGENTS.md" && link.fetch("target") == "~/Dropbox/_/var/copilot/copilot-instructions.md" && link.fetch("source_external") == true }
-			environment = linux.fetch("modules").find { |mod| mod.fetch("name") == "environment" }
-			abort "missing linux environment module" unless environment
-			abort "environment should link linux session.conf" unless environment.fetch("links_to_create").any? { |link| link.fetch("source") == "environment.d/session.linux.conf" && link.fetch("target") == "~/.config/environment.d/session.conf" }
-			abort "environment should not link variables file" if environment.fetch("links_to_create").any? { |link| link.fetch("target") == "~/.config/environment/variables" || link.fetch("target") == "~/.config/environment.d/00-base.conf" }
-			abort "dropignore module should be removed" if linux.fetch("modules").any? { |mod| mod.fetch("name") == "dropignore" }
-			opencode = linux.fetch("modules").find { |mod| mod.fetch("name") == "opencode" }
-			abort "missing private opencode module" unless opencode
-			abort "missing opencode package" unless opencode.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "brew:opencode" }
-			abort "opencode should not install aicommits package" if opencode.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "brew:aicommits" }
-			abort "opencode should create shared config directory" unless opencode.fetch("directories_to_create").any? { |dir| dir.fetch("target") == "~/Dropbox/_/var/opencode/config" }
-			abort "opencode should create shared data directory" unless opencode.fetch("directories_to_create").any? { |dir| dir.fetch("target") == "~/Dropbox/_/var/opencode/share" }
-			abort "opencode should link XDG config to shared state" unless opencode.fetch("links_to_create").any? { |link| link.fetch("source") == "~/Dropbox/_/var/opencode/config" && link.fetch("target") == "~/.config/opencode" && link.fetch("source_external") == true }
-			abort "opencode should link XDG data to shared state" unless opencode.fetch("links_to_create").any? { |link| link.fetch("source") == "~/Dropbox/_/var/opencode/share" && link.fetch("target") == "~/.local/share/opencode" && link.fetch("source_external") == true }
-			abort "opencode should use shared agent instructions" unless opencode.fetch("links_to_create").any? { |link| link.fetch("source") == "~/Dropbox/ajans/agents/AGENTS.md" && link.fetch("target") == "~/Dropbox/_/var/opencode/config/AGENTS.md" && link.fetch("source_external") == true }
-			abort "opencode should not link skills directly" if opencode.fetch("links_to_create").any? { |link| link.fetch("target").include?("/skills/") }
-
-			macos = JSON.parse(File.read(ENV.fetch("PRIVATE_MACOS_PLAN_JSON")))
-			abort "macos codex should be extra-only" if macos.fetch("modules").any? { |mod| mod.fetch("name") == "codex" }
-			macos_extra = JSON.parse(File.read(ENV.fetch("PRIVATE_MACOS_EXTRA_PLAN_JSON")))
-			macos_codex = macos_extra.fetch("modules").find { |mod| mod.fetch("name") == "codex" }
-			abort "missing macos codex module" unless macos_codex
-			abort "missing macos codex cask" unless macos_codex.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "cask:codex" }
-			abort "macos codex should seed local config" unless macos_codex.fetch("seeds_to_create").any? { |seed| seed.fetch("source") == "config.toml" && seed.fetch("target") == "~/.codex/config.toml" }
-			macos_environment = macos.fetch("modules").find { |mod| mod.fetch("name") == "environment" }
-			abort "missing macos environment module" unless macos_environment
-			abort "environment should link macos session.conf" unless macos_environment.fetch("links_to_create").any? { |link| link.fetch("source") == "environment.d/session.macos.conf" && link.fetch("target") == "~/.config/environment.d/session.conf" }
-			abort "macos environment should not link variables file" if macos_environment.fetch("links_to_create").any? { |link| link.fetch("target") == "~/.config/environment/variables" || link.fetch("target") == "~/.config/environment.d/00-base.conf" }
-			copilot = macos.fetch("modules").find { |mod| mod.fetch("name") == "copilot" }
-			abort "missing macos copilot module" unless copilot
-			abort "missing macos copilot-cli cask" unless copilot.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "cask:copilot-cli" }
-			abort "copilot wrapper should be removed" if copilot.fetch("links_to_create").any? { |link| link.fetch("source") == "bin/copilot" || link.fetch("target") == "~/Dropbox/_/bin/copilot" }
-			abort "macos dropignore module should be removed" if macos.fetch("modules").any? { |mod| mod.fetch("name") == "dropignore" }
-		'
-	fi
-
-	file_provider_repo=$tmpdir/file-provider/Library/CloudStorage/Dropbox/home-
-	mkdir -p "$file_provider_repo/codex/bin" "$file_provider_repo/codex/hooks"
-	cat >"$file_provider_repo/AGENTS.md" <<'EOF'
----
-tilde:
-  protocol: tilde/v1
-  role: private
----
-
-# Private File Provider Smoke
-EOF
-	cat >"$file_provider_repo/codex/README.md" <<'EOF'
+	file_provider_repo=$tmpdir/file-provider/Library/CloudStorage/Dropbox
+	mkdir -p "$file_provider_repo/etc/example/bin" "$file_provider_repo/etc/example/hooks"
+	cat >"$file_provider_repo/etc/example/README.md" <<'EOF'
 ---
 all:
   links:
-    bin/sodexo: ~/Dropbox/_/bin/sodexo
-    hooks/: ~/Dropbox/_/var/codex/hooks
+    bin/tool: ~/Dropbox/bin/tool
+    hooks/: ~/Dropbox/var/opt/example/hooks
 ---
-
-# Codex
 EOF
-	touch "$file_provider_repo/codex/bin/sodexo" "$file_provider_repo/codex/hooks/shellcheck"
-
+	touch "$file_provider_repo/etc/example/bin/tool" "$file_provider_repo/etc/example/hooks/check"
 	git -C "$file_provider_repo" init -q
-	git -C "$file_provider_repo" config user.email smoke@example.invalid
-	git -C "$file_provider_repo" config user.name Smoke
-	git -C "$file_provider_repo" add AGENTS.md codex
-	git -C "$file_provider_repo" commit -q -m init
+	git -C "$file_provider_repo" add etc
+	git -C "$file_provider_repo" -c user.name=Test -c user.email=test@example.invalid commit -qm 'Initialize File Provider checkout'
 
 	HOME=$tmpdir/file-provider "$tilde" plan --repo "$file_provider_repo" --platform macos --host smoke >"$file_provider_plan_json"
 
 	FILE_PROVIDER_PLAN_JSON=$file_provider_plan_json ruby -rjson -e '
 		plan = JSON.parse(File.read(ENV.fetch("FILE_PROVIDER_PLAN_JSON")))
-		dropbox_actions = plan.fetch("actions").select { |action| action.fetch("kind") == "link" && action.fetch("target").start_with?("~/Dropbox/") }
-		abort "missing Dropbox actions" if dropbox_actions.empty?
-		absolute = dropbox_actions.find { |action| action.fetch("link_value").start_with?("/") }
-		abort "Dropbox action should not use host-absolute link value: #{absolute.fetch("id")}" if absolute
-		wrapper = dropbox_actions.find { |action| action.fetch("target") == "~/Dropbox/_/bin/sodexo" }
-		abort "missing file-provider wrapper link" unless wrapper
-		abort "wrapper should use logical Dropbox-relative value" unless wrapper.fetch("link_value") == "../../home-/codex/bin/sodexo"
-		hook = dropbox_actions.find { |action| action.fetch("target") == "~/Dropbox/_/var/codex/hooks/shellcheck" }
-		abort "missing file-provider hook link" unless hook
-		abort "hook should use logical Dropbox-relative value" unless hook.fetch("link_value") == "../../../../home-/codex/hooks/shellcheck"
+		links = plan.fetch("actions").select { |action| action.fetch("kind") == "link" }
+		values = links.to_h { |action| action.values_at("target", "link_value") }
+		abort "wrong portable bin link" unless values.fetch("~/Dropbox/bin/tool") == "../etc/example/bin/tool"
+		abort "wrong portable hook link" unless values.fetch("~/Dropbox/var/opt/example/hooks/check") == "../../../../etc/example/hooks/check"
 	'
 
 	rm -rf "$target_module"
@@ -624,36 +536,25 @@ EOF
 		linux_dash = extra_plan.fetch("modules").find { |mod| mod.fetch("name") == "linux-" }
 		abort "missing linux dash variant at extra level" unless linux_dash
 		abort "linux dash variant should follow linux" unless extra_plan.fetch("modules")[1].fetch("name") == "linux-"
-		calibre = linux_dash.fetch("packages_to_install").find { |pkg| pkg.fetch("value") == "flatpak:com.calibre_ebook.calibre" }
-		abort "missing calibre flatpak package" unless calibre
-		abort "calibre should be graphical" unless calibre.fetch("condition") == "graphical"
-		calibre_action = extra_plan.fetch("actions").find { |action| action.fetch("id") == "public/linux-:package:install:flatpak:com.calibre_ebook.calibre" }
-		abort "missing calibre package action" unless calibre_action
-		abort "calibre action should be graphical" unless calibre_action.fetch("condition") == "graphical"
+		flatpak = linux_dash.fetch("packages_to_install").find { |pkg| pkg.fetch("value") == "flatpak:org.example.App" }
+		abort "missing Flatpak package" unless flatpak
+		abort "Flatpak should be graphical" unless flatpak.fetch("condition") == "graphical"
+		flatpak_action = extra_plan.fetch("actions").find { |action| action.fetch("id") == "source/linux-:package:install:flatpak:org.example.App" }
+		abort "missing Flatpak package action" unless flatpak_action
+		abort "Flatpak action should be graphical" unless flatpak_action.fetch("condition") == "graphical"
 		extra = extra_plan.fetch("modules").find { |mod| mod.fetch("name") == "zz-extra-smoke" }
 		abort "missing extra module at extra level" unless extra
 		abort "wrong extra module level" unless extra.fetch("level") == "extra"
 		abort "missing top-level extra module package" unless extra.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "brew:extra-smoke" }
-		c = extra_plan.fetch("modules").find { |mod| mod.fetch("name") == "c" }
-		abort "missing c extra module" unless c
-		abort "missing c llvm package" unless c.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "brew:llvm" }
-		javascript = extra_plan.fetch("modules").find { |mod| mod.fetch("name") == "javascript" }
-		abort "missing javascript module" unless javascript
-		abort "missing bun formula" unless javascript.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "brew:bun" }
-		abort "virtualbox module should be removed" if extra_plan.fetch("modules").any? { |mod| mod.fetch("name") == "virtualbox" }
-		ghostty = extra_plan.fetch("modules").find { |mod| mod.fetch("name") == "ghostty" }
-		abort "missing ghostty module" unless ghostty
-		abort "ghostty linux plan should not install cask" if ghostty.fetch("packages_to_install").any? { |pkg| pkg.fetch("type") == "cask" }
-		vscode = extra_plan.fetch("modules").find { |mod| mod.fetch("name") == "vscode" }
-		abort "missing vscode module" unless vscode
-		abort "vscode linux plan should not install cask" if vscode.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "cask:visual-studio-code" }
+
 	'
 
 	rm -rf "$platform_module"
 	mkdir -p "$platform_module"
 	cat >"$platform_module/README.md" <<'EOF'
 ---
-macos: ~
+macos:
+  packages: [cask:example]
 ---
 
 # Platform Smoke
@@ -693,18 +594,10 @@ EOF
 
 	MACOS_PLAN_JSON=$macos_plan_json ruby -rjson -e '
 		plan = JSON.parse(File.read(ENV.fetch("MACOS_PLAN_JSON")))
-		abort "gnome should not be planned on macos" if plan.fetch("modules").any? { |mod| mod.fetch("name") == "gnome" }
 		abort "linux should not be planned on macos" if plan.fetch("modules").any? { |mod| mod.fetch("name") == "linux" }
-		ghostty = plan.fetch("modules").find { |mod| mod.fetch("name") == "ghostty" }
-		abort "missing ghostty module on macos" unless ghostty
-		abort "missing ghostty macos cask" unless ghostty.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "cask:ghostty" }
-		chrome = plan.fetch("modules").find { |mod| mod.fetch("name") == "chrome" }
-		abort "missing chrome module on macos" unless chrome
-		abort "missing chrome beta macos cask" unless chrome.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "cask:google-chrome@beta" }
-		abort "chrome macos plan should not include linux install" if chrome.fetch("special_sections").key?("Install")
-		abort "virtualbox should not be planned on macos" if plan.fetch("modules").any? { |mod| mod.fetch("name") == "virtualbox" }
 		smoke = plan.fetch("modules").find { |mod| mod.fetch("name") == "zz-platform-smoke" }
 		abort "missing platform module" unless smoke
+		abort "missing macos cask" unless smoke.fetch("packages_to_install").any? { |pkg| pkg.fetch("value") == "cask:example" }
 		abort "missing platform install section" unless smoke.fetch("special_sections").key?("Install")
 		abort "platform install prose should still be executable" unless smoke.fetch("special_sections").fetch("Install").fetch("bash_only")
 		body = smoke.fetch("special_sections").fetch("Install").fetch("body")
@@ -853,7 +746,7 @@ EOF
 		abort "refresh should include configure section" unless smoke.fetch("special_sections").key?("Configure")
 		actions = plan.fetch("actions")
 		smoke_indexes = %w[Prerequisites Install Post\ Install Update Configure].to_h do |name|
-			[name, actions.index { |action| action.fetch("module_id") == "public/zz-refresh-smoke" && action.fetch("name", nil) == name }]
+			[name, actions.index { |action| action.fetch("module_id") == "source/zz-refresh-smoke" && action.fetch("name", nil) == name }]
 		end
 		abort "refresh should include all smoke section actions" if smoke_indexes.values.any?(&:nil?)
 		abort "refresh should run install before update" unless smoke_indexes.fetch("Install") < smoke_indexes.fetch("Update")
@@ -928,15 +821,11 @@ EOF
 		abort "greedy upgrade actions should run after managed refresh" unless upgrade_indexes.min > update_indexes.max
 	'
 
-	NORMAL_PLAN_JSON=$normal_plan_json EXTRA_PLAN_JSON=$extra_plan_json MACOS_PLAN_JSON=$macos_plan_json PRIVATE_PLAN_JSON=$private_plan_json PRIVATE_EXTRA_PLAN_JSON=$private_extra_plan_json PRIVATE_MACOS_PLAN_JSON=$private_macos_plan_json PRIVATE_MACOS_EXTRA_PLAN_JSON=$private_macos_extra_plan_json ALIGN_PLAN_JSON=$align_plan_json REFRESH_PLAN_JSON=$refresh_plan_json MANAGED_PLAN_JSON=$managed_plan_json GREEDY_PLAN_JSON=$greedy_plan_json ruby -rjson -ropen3 -e '
+	NORMAL_PLAN_JSON=$normal_plan_json EXTRA_PLAN_JSON=$extra_plan_json MACOS_PLAN_JSON=$macos_plan_json ALIGN_PLAN_JSON=$align_plan_json REFRESH_PLAN_JSON=$refresh_plan_json MANAGED_PLAN_JSON=$managed_plan_json GREEDY_PLAN_JSON=$greedy_plan_json ruby -rjson -ropen3 -e '
 		%w[
 			NORMAL_PLAN_JSON
 			EXTRA_PLAN_JSON
 			MACOS_PLAN_JSON
-			PRIVATE_PLAN_JSON
-			PRIVATE_EXTRA_PLAN_JSON
-			PRIVATE_MACOS_PLAN_JSON
-			PRIVATE_MACOS_EXTRA_PLAN_JSON
 			ALIGN_PLAN_JSON
 			REFRESH_PLAN_JSON
 			MANAGED_PLAN_JSON
@@ -957,19 +846,17 @@ EOF
 	'
 
 	repair_home=$tmpdir/repair-home
-	repair_repo=$repair_home/Dropbox/home
-	cleanup_repair_repo=$repair_home
-	mkdir -p "$repair_home/Dropbox"
+	repair_repo=$repair_home/Dropbox
+	mkdir -p "$repair_home"
 	cp -a "$repo" "$repair_repo"
-	cp -a "$repo/../ajans" "$repair_home/Dropbox/ajans"
 	head=$(git -C "$repair_repo" rev-parse HEAD)
 	cat >"$XDG_STATE_HOME/tilde/state.yml" <<EOF
-protocol: tilde/v1
-public: $repair_repo
+protocol: tilde/v2
+source: $repair_repo
 applied:
   level: normal
   platform: linux
-  public: $head
+  source: $head
 EOF
 
 	HOME=$repair_home "$tilde" plan --repo "$repair_repo" --allow-dirty --mode repair --platform linux --host smoke-repair >"$repair_plan_json"

@@ -68,6 +68,42 @@ assert_short_handoff_command() {
 	assert_command_syntax "$command"
 }
 
+test_source_preflight() {
+	local tilde=$1
+	local home=$2
+	local fake_bin=$3
+
+	local repo
+
+	mkdir -p "$home/Dropbox/etc/example" "$home/Dropbox/home" "$home/.local/src"
+	printf '# Example\n' >"$home/Dropbox/etc/example/README.md"
+	printf '# Activities\n' >"$home/Dropbox/home/README.md"
+	for repo in "$home/Dropbox/home" "$home/Dropbox"; do
+		git -C "$repo" init -q
+	done
+	git -C "$home/Dropbox" add etc
+	git -C "$home/Dropbox/home" add README.md
+	for repo in "$home/Dropbox/home" "$home/Dropbox"; do
+		git -C "$repo" -c user.name=Test -c user.email=test@example.invalid commit -qm 'Initialize checkout'
+	done
+	HOME=$home TILDE_FAKE_SSH_RUN=1 PATH=$fake_bin:$PATH "$tilde" preflight remote target --format json |
+		ruby -rjson -e '
+			data = JSON.parse(STDIN.read)
+			abort "wrong backend" unless data.fetch("backend") == "dropbox"
+			abort "preflight missed the source" unless data.dig("repositories", "source", "path") == "~/Dropbox"
+			abort "wrong Dropbox runtime" unless data.dig("dropbox_runtime", "path") == "~/Dropbox/src/tilde"
+			abort "expected state recovery" if data.dig("state", "present")
+		'
+
+	git clone -q "$home/Dropbox" "$home/.local/src/local"
+	HOME=$home TILDE_FAKE_SSH_RUN=1 PATH=$fake_bin:$PATH "$tilde" preflight remote target --format json |
+		ruby -rjson -e '
+			data = JSON.parse(STDIN.read)
+			abort "preflight guessed a source" unless data.fetch("repositories").empty?
+			abort "preflight missed the ambiguity" unless data.fetch("next").include?("choose-source-repository")
+		'
+}
+
 # ------------------------------------------------------------------------------------------------------------------------
 # Main
 # ------------------------------------------------------------------------------------------------------------------------
@@ -134,6 +170,9 @@ main() {
 	mkdir -p "$align_home" "$align_repo/config" "$align_repo/app" "$align_state/tilde" "$fake_bin" "$real_bin" "$sudo_alias_root/bin"
 	cat >"$fake_bin/ssh" <<'EOF'
 #!/usr/bin/env sh
+if [ "${TILDE_FAKE_SSH_RUN:-}" = 1 ]; then
+	exec sh -s
+fi
 printf '%s\n' "$@" > "$TILDE_FAKE_SSH_ARGS"
 cat > "$TILDE_FAKE_SSH_BODY"
 if [ -n "${TILDE_FAKE_SSH_EXIT:-}" ]; then
@@ -303,6 +342,7 @@ EOF
 		abort "expected ssh route to fail when remote script fails"
 	fi
 	grep -Fq 'E: remote script failed on target with exit 7' "$ssh_err"
+	test_source_preflight "$tilde" "$tmpdir/preflight-home" "$fake_bin"
 
 	if "$tilde" checkout remote --host target >"$checkout_err" 2>&1; then
 		abort "expected incomplete checkout remote command to fail"

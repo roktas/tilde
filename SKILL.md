@@ -11,7 +11,7 @@ work. The `.agents/specs/tilde.md` path is only a symlink to the same canonical 
 
 The provisioning model is:
 
-- Desired state comes from the current committed public/private home repositories.
+- Desired state comes from the committed home repository or recorded public/private pair.
 - The only persistent Tilde state file is `~/.local/state/tilde/state.yml`.
 - `state.yml` stores repository bindings and the last fully converged commit anchors.
 - Planning evaluates current manifests and targeted live facts on every run.
@@ -23,11 +23,12 @@ When existing docs, code, habits, or memory conflict with `references/specificat
 
 ## Agent Quickstart
 
-On a PFHS host, use `tilde_repo` from target-local `status --format shell` as the sole source repository. Generate
-one plan on that host with `plan --repo "$tilde_repo"`. Use the target host, platform, level, and mode reported by
-status. Preflight reports this repository under `repositories.source`. After a successful apply, make sure that
-`tilde_applied_commit` matches the full Git commit of the target source. The public/private workflow below applies
-to hosts that still have legacy bindings during the transition.
+Read target-local `status --format shell`. If it returns `tilde_repo`, create one plan for that source. Use the host,
+platform, level, and mode from the same status output. After a run that advances the anchor, compare
+`tilde_applied_commit` with `tilde_head`.
+
+If status returns `tilde_public_repo`, use the public repository and the optional `tilde_private_repo`. Make one plan
+per configured repository and pass the plans to one apply call.
 
 When the user invokes a Tilde prompt such as `/tilde <command> [target] [qualifiers...]`:
 
@@ -203,19 +204,7 @@ package refreshes, broad package upgrades, or `Update` sections.
 When an agent workflow materializes plan JSON files, create them under a per-run temporary directory and remove that
 directory at exit. Do not write fixed plan paths such as `/tmp/opencode/HOST-public.json`, and do not leave plan files
 behind after `tilde apply`. If generated plan files will be applied, generate and apply them inside the same temporary
-directory lifetime. A separate plan-only preflight is disposable and must not be described as the plan that was later
-applied:
-
-```bash
-tmpdir=$(mktemp -d)
-trap 'rm -rf "$tmpdir"' EXIT
-
-"$TILDE" plan --mode refresh --repo ~/Dropbox/home --host newton --format json > "$tmpdir/public.json"
-"$TILDE" apply --plan "$tmpdir/public.json"
-```
-
-Successful Tilde-generated `refresh` plans advance `applied` anchors after every required action succeeds. If a refresh
-apply returns `deferred`, `conflict`, or `notok`, anchors stay unchanged and the run did not fully converge.
+directory lifetime. If you ran a separate preview, distinguish it from the plan used for apply.
 
 ### Command Result Integrity
 
@@ -261,21 +250,20 @@ TILDE=${TILDE:-"$HOME/.agents/skills/tilde/bin/tilde"}
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 
-"$TILDE" status --format shell > "$tmpdir/status.sh"
+"$TILDE" status --format shell > "$tmpdir/status.sh" || exit $?
 . "$tmpdir/status.sh"
-[ -n "$tilde_public_repo" ] || exit 1
+[ -n "${tilde_repo:-}" ] || exit 1
 
 "$TILDE" plan \
   --mode "$tilde_update_mode" \
-  --repo "$tilde_public_repo" \
+  --repo "$tilde_repo" \
   --host "$tilde_host" \
   --platform "$tilde_platform" \
   --level "$tilde_level" \
-  --format json > "$tmpdir/public.json"
+  --format json > "$tmpdir/source.json"
 ```
 
-Generate the optional private plan in the same directory, then use the captured-apply JSON parsing pattern from the
-remote workflow below. Do not redirect plan stderr into its JSON file.
+Use the apply result handling in the remote workflow below.
 
 ## Remote Script Execution
 
@@ -336,13 +324,13 @@ For mutating remote prompt workflows such as `deploy`, `update`, `repair`, and r
   if a target-side patch completed the workflow. If live debugging requires a temporary target edit, treat it as a
   separate explicitly approved recovery/debug operation, capture the diff, port accepted changes to the controller
   source repository, then refresh the target through checkout freshness routes before retrying.
-- On Git-backed remote hosts, also refresh the target public/private desired-state checkouts from the controller
-  repositories before planning. If a target checkout is dirty or cannot be fast-forwarded from the controller bundle,
-  stop with `deferred`.
+- On Git-backed remote hosts, refresh the target desired-state checkout from the approved controller repository before
+  planning. For paired deployments, refresh both configured checkouts. If a target checkout is dirty or cannot
+  fast-forward from the controller bundle, stop with `deferred`.
 - On Dropbox-backed remote hosts, do not replace synced repositories with controller bundles; report stale or unsynced
   target checkouts as `deferred` unless the user asks for a Git-backed checkout refresh.
-- On Dropbox-backed remote hosts, missing Git objects, `bad object` errors, or failed commit-diff traversal in public or
-  private desired-state repositories are repository-health problems, not ordinary desired-state drift. Do not hide
+- On Dropbox-backed remote hosts, missing Git objects, `bad object` errors, or failed commit-diff traversal in a
+  desired-state repository are repository-health problems, not ordinary desired-state drift. Do not hide
   `git fetch`, `git fetch --refetch`, `git fsck`, `git gc`, checkout replacement, or direct repository repair inside
   `deploy`, `update`, `align`, or the public `/tilde repair` desired-state workflow. Report the exact repo, path, and
   error. If the user has not already approved autonomous recovery for this operation, mark only that host `deferred` and
@@ -367,7 +355,7 @@ controller_runtime=${TILDE%/bin/tilde}
 For Git-backed desired-state checkout freshness, pass the selected controller data repository and the target checkout:
 
 ```bash
-"$TILDE" checkout remote --host vps --repo ~/Dropbox/home --target '~/.local/src/home'
+"$TILDE" checkout remote --host vps --repo ~/Dropbox --target '~/.local/src/local'
 ```
 
 Do not call `checkout remote` with only `--host`; the route cannot infer which controller repository maps to which
@@ -415,47 +403,22 @@ tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 status_sh=$tmpdir/status.sh
 
-tilde status --format shell > "$status_sh"
+tilde status --format shell > "$status_sh" || exit $?
 . "$status_sh"
 SCRIPT
 ```
 
-Use the returned `tilde_public_repo` and `tilde_private_repo` paths when generating target-local plans, and use
-`tilde_update_mode` for update state recovery. Do not hard-code `~/Dropbox/home`, `~/Dropbox/home-`,
-`~/.local/src/home`, or `~/.local/src/home-` unless those paths came from target status, explicit user arguments, or
-active home policy for a stale Git-backed target that must be refreshed before status can be trusted.
+Use `tilde_repo` for a single source. For paired deployments, use `tilde_public_repo` and the optional
+`tilde_private_repo`. Use `tilde_update_mode` to distinguish refresh from state recovery.
 
-For a fresh remote `deploy`, `state.yml` may not exist yet, so `tilde status --format shell` may not return repository
-bindings. If the immediately preceding preflight proves a Dropbox-backed target has clean public/private repositories,
-use those target-side preflight paths as the first deploy bindings. If preflight does not prove the path, stop with
-`deferred`; do not invent a target repository path from controller conventions.
+If status has no binding, use an explicit target binding or a checkout proved by the immediately preceding preflight.
+For a single source, read `repositories.source`. If preflight returns `choose-source-repository`, ask which checkout
+to use. If preflight cannot prove a path and there is no explicit binding, stop with `deferred`.
 
-For Git-backed targets whose status binds repositories outside Dropbox, controller-side `~/Dropbox/...` source paths are
-not target paths. Do not create target-side `~/Dropbox` for repository binding, cleanup, shared app state, or convenience
-paths unless active target policy explicitly says that host has Dropbox-backed storage.
+On a Git-backed target, use the target's Git path. Use Dropbox paths only when the target's policy specifies
+Dropbox-backed storage.
 
-When a remote workflow needs repository bindings in a target-side script, bind them from target status shell output
-before planning. Do not retype host-convention paths in `tilde plan --repo ...` commands:
-
-```bash
-TILDE=${TILDE:-"$HOME/.agents/skills/tilde/bin/tilde"}
-"$TILDE" ssh spinoza << 'SCRIPT'
-tmpdir=$(mktemp -d)
-trap 'rm -rf "$tmpdir"' EXIT
-status_sh=$tmpdir/status.sh
-
-tilde status --format shell > "$status_sh"
-. "$status_sh"
-if [ -z "$tilde_public_repo" ]; then
-  printf '%s\n' 'STATUS_FAILED: missing tilde_public_repo' >&2
-  exit 1
-fi
-SCRIPT
-```
-
-Remote state is target-local. For `/tilde update spinoza`, `/tilde update ssh:spinoza`, `/tilde deploy spinoza`,
-`/tilde deploy ssh:spinoza`, `/tilde doctor spinoza`, `/tilde status spinoza`, and `/tilde align spinoza`, do not read the controller's
-`~/.local/state/tilde/state.yml`. If state or repository bindings are needed, read them on the target:
+For a read-only status request on a current target, run status there:
 
 ```bash
 TILDE=${TILDE:-"$HOME/.agents/skills/tilde/bin/tilde"}
@@ -471,31 +434,26 @@ tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 status_sh=$tmpdir/status.sh
 
-tilde status --format shell > "$status_sh"
+tilde status --format shell > "$status_sh" || exit $?
 . "$status_sh"
-if [ -z "$tilde_public_repo" ]; then
-  printf '%s\n' 'STATUS_FAILED: missing tilde_public_repo' >&2
-  exit 1
-fi
+plan_repo() {
+  tilde plan --mode "$tilde_update_mode" --repo "$1" \
+    --host "$tilde_host" --platform "$tilde_platform" --level "$tilde_level" --format json
+}
 
-tilde plan \
-  --mode "$tilde_update_mode" \
-  --repo "$tilde_public_repo" \
-  --host "$tilde_host" \
-  --platform "$tilde_platform" \
-  --level "$tilde_level" \
-  --format json > "$tmpdir/public.json" || exit $?
-if [ -n "$tilde_private_repo" ]; then
-  tilde plan \
-    --mode "$tilde_update_mode" \
-    --repo "$tilde_private_repo" \
-    --host "$tilde_host" \
-    --platform "$tilde_platform" \
-    --level "$tilde_level" \
-    --format json > "$tmpdir/private.json" || exit $?
-  set -- --plan "$tmpdir/public.json" --plan "$tmpdir/private.json"
-else
+if [ -n "${tilde_repo:-}" ]; then
+  plan_repo "$tilde_repo" > "$tmpdir/source.json" || exit $?
+  set -- --plan "$tmpdir/source.json"
+elif [ -n "${tilde_public_repo:-}" ]; then
+  plan_repo "$tilde_public_repo" > "$tmpdir/public.json" || exit $?
   set -- --plan "$tmpdir/public.json"
+  if [ -n "${tilde_private_repo:-}" ]; then
+    plan_repo "$tilde_private_repo" > "$tmpdir/private.json" || exit $?
+    set -- "$@" --plan "$tmpdir/private.json"
+  fi
+else
+  printf '%s\n' 'No target repository binding in status' >&2
+  exit 1
 fi
 
 apply_json=$tmpdir/apply.json
@@ -549,11 +507,7 @@ exit(data.fetch("completed") && bad.empty? ? 0 : 1)
 SCRIPT
 ```
 
-Replace repository paths with the target host's configured bindings. Omit the private plan when the target has no
-private repository.
-
-For remote align, use the same target-local workflow and apply-capture pattern with `mode=align`. Do not call the
-target's direct `tilde align` route for a remote prompt workflow, and do not suppress diagnostics.
+For remote align, set `tilde_update_mode=align` after reading status and use the same plan and apply steps.
 
 Every Tilde `status`, `doctor`, `checkout`, `plan`, `apply`, `align`, or verification step must treat a non-zero exit
 as failed, deferred, or conflicted, even when stdout is empty. Do not redirect stderr to `/dev/null` for these steps,
@@ -831,11 +785,8 @@ For weaker or low-context agents:
 - Treat SSH host-key verification failures as reachability/trust deferrals. Do not run `ssh-keyscan`, disable host-key
   checking, edit `known_hosts`, or accept host keys automatically without explicit operator approval for exact hosts.
 - After remote runtime freshness is verified, read `tilde status --format shell` on the target into a temp file, source
-  it, and use the returned `tilde_public_repo`, `tilde_private_repo`, and `tilde_update_mode` variables for remote plan
-  paths and update state recovery. Do not guess Dropbox or Git-backed checkout paths when status or explicit policy can
-  supply them.
-- For fresh remote `deploy`, if status has no bindings yet but preflight proved clean Dropbox-backed target
-  repositories, use those preflight target paths for the first deploy apply.
+  it, and use the target bindings and `tilde_update_mode`. For an unbound host, use the path proved by preflight or
+  supplied by the operator.
 - Do not create `~/Dropbox` on a target just because controller source repositories live under Dropbox, an example uses
   `~/Dropbox/home`, or post-update cleanup mentions Dropbox. If target status binds Git-backed repositories under
   `~/.local/src`, use those paths and skip Dropbox-only maintenance when `~/Dropbox` is absent.

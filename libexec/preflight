@@ -234,6 +234,16 @@ read_state_value() {
 	sed -n "s/^$key:[[:space:]]*//p" "$file" 2>/dev/null | head -n 1 | sed 's/^"//; s/"$//'
 }
 
+source_checkout() {
+	[ -e "$1/.git" ] &&
+		git -C "$1" ls-tree HEAD -- etc 2>/dev/null | grep -q '^040000 tree '
+}
+
+legacy_checkout() {
+	[ -e "$1/.git" ] &&
+		git -C "$1" show HEAD:AGENTS.md 2>/dev/null | grep -Eq "^  role: $2[[:space:]]*$"
+}
+
 repo_probe() {
 	prefix=$1
 	path=$2
@@ -248,7 +258,7 @@ repo_probe() {
 		return
 	fi
 
-	if [ -d "$expanded/.git" ]; then
+	if [ -e "$expanded/.git" ]; then
 		emit "repo_${prefix}_git" true
 	else
 		emit "repo_${prefix}_git" false
@@ -346,10 +356,39 @@ else
 fi
 
 state=$HOME/.local/state/tilde/state.yml
+state_protocol=
 state_source=
-[ ! -r "$state" ] || state_source=$(read_state_value source "$state")
+state_public=
+state_private=
+if [ -r "$state" ]; then
+	state_protocol=$(read_state_value protocol "$state")
+	case $state_protocol in
+	tilde/v2)
+		state_source=$(read_state_value source "$state")
+		;;
+	tilde/v1)
+		state_public=$(read_state_value public "$state")
+		state_private=$(read_state_value private "$state")
+		;;
+	esac
+fi
+
+source=$state_source
+source_ambiguous=false
+if [ -z "$source$state_public$state_private" ]; then
+	for candidate in "$HOME/Dropbox" "$HOME/.local/src/local"; do
+		source_checkout "$candidate" || continue
+		if [ -n "$source" ]; then
+			source=
+			source_ambiguous=true
+			break
+		fi
+		source=$candidate
+	done
+fi
+
 dropbox_runtime=$HOME/Dropbox/tilde
-if [ -n "$state_source" ] && [ "$(selected_backend "$state_source")" = dropbox ]; then
+if [ "$(selected_backend "$source")" = dropbox ]; then
 	dropbox_runtime=$HOME/Dropbox/src/tilde
 fi
 emit dropbox_runtime_path "$(display_path "$dropbox_runtime")"
@@ -385,40 +424,45 @@ fi
 emit state_path "$(display_path "$state")"
 if [ -r "$state" ]; then
 	emit state_present true
-	state_public=$(read_state_value public "$state")
-	state_private=$(read_state_value private "$state")
 	emit state_public "$state_public"
 	emit state_private "$state_private"
 	emit state_source "$state_source"
-	if grep -q '^applied:' "$state"; then
-		emit state_applied true
-	else
-		emit state_applied false
-	fi
+	case $state_protocol in
+	tilde/v2)
+		if [ -n "$state_source" ] && grep -Eq '^  source: [0-9a-f]{7,64}$' "$state"; then
+			emit state_applied true
+		fi
+		;;
+	tilde/v1)
+		if grep -Eq '^  (public|private): [0-9a-f]{7,64}$' "$state"; then
+			emit state_applied true
+		fi
+		;;
+	esac
 else
 	emit state_present false
 	emit state_applied false
-	state_public=
-	state_private=
 fi
 
-if [ -n "$state_source" ]; then
-	emit backend "$(selected_backend "$state_source")"
-	repo_probe source "$state_source"
+if [ "$source_ambiguous" = true ]; then
+	emit source_ambiguous true
+elif [ -n "$source" ]; then
+	emit backend "$(selected_backend "$source")"
+	repo_probe source "$source"
 else
 	public=$state_public
 	private=$state_private
 	if [ -z "$public" ]; then
-		if [ -d "$HOME/Dropbox/home/.git" ]; then
+		if legacy_checkout "$HOME/Dropbox/home" public; then
 			public=~/Dropbox/home
-		elif [ -d "$HOME/.local/src/home/.git" ]; then
+		elif legacy_checkout "$HOME/.local/src/home" public; then
 			public=~/.local/src/home
 		fi
 	fi
 	if [ -z "$private" ]; then
-		if [ -d "$HOME/Dropbox/home-/.git" ]; then
+		if legacy_checkout "$HOME/Dropbox/home-" private; then
 			private=~/Dropbox/home-
-		elif [ -d "$HOME/.local/src/home-/.git" ]; then
+		elif legacy_checkout "$HOME/.local/src/home-" private; then
 			private=~/.local/src/home-
 		fi
 	fi
@@ -507,12 +551,13 @@ dropbox_runtime = {
   "dirty" => bool.call("dropbox_runtime_dirty")
 }.compact
 dropbox_runtime["current"] = dropbox_runtime["commit"] == controller_commit if dropbox_runtime["commit"] && !controller_commit.empty?
-dropbox_runtime_ready = dropbox_runtime["exists"] &&
+runtime_ready = runtime["current"] && runtime["bin"] && !runtime["dirty"]
+dropbox_runtime_ready = raw["backend"] == "dropbox" && dropbox_runtime["exists"] &&
   dropbox_runtime["git"] &&
   dropbox_runtime["bin"] &&
   dropbox_runtime["current"] &&
   !dropbox_runtime["dirty"]
-runtime_blocker = if runtime["exists"] && !runtime["dropbox_link"]
+runtime_blocker = if !runtime_ready && runtime["exists"] && !runtime["dropbox_link"]
   if runtime["symlink"]
     "remove-or-replace-runtime-link"
   elsif runtime["git"] && runtime["dirty"]
@@ -532,18 +577,19 @@ elsif bool.call("bootstrap_needed")
   next_steps << "run-handoff" unless bool.call("sudo_noninteractive")
   next_steps << "run-boot"
 else
-  if raw["backend"] == "dropbox" && dropbox_runtime_ready && !runtime["dropbox_link"]
+  if dropbox_runtime_ready && !runtime["dropbox_link"] && (runtime_replaceable || runtime_blocker)
     next_steps << (runtime_replaceable ? "link-dropbox-runtime" : runtime_blocker)
-  elsif raw["backend"] == "dropbox" && dropbox_runtime["exists"] && !dropbox_runtime_ready
+  elsif raw["backend"] == "dropbox" && dropbox_runtime["exists"] && !runtime_ready && !dropbox_runtime_ready
     next_steps << "wait-for-dropbox-runtime"
   end
 
   if runtime_blocker
     next_steps << runtime_blocker unless next_steps.include?(runtime_blocker)
-  elsif !runtime["current"] && !dropbox_runtime_ready
+  elsif !runtime_ready && !dropbox_runtime_ready
     next_steps << "checkout-runtime"
   end
 end
+next_steps << "choose-source-repository" if bool.call("source_ambiguous")
 next_steps << "use-target-dropbox-repositories" if raw["backend"] == "dropbox"
 next_steps << "refresh-git-backed-repositories" if raw["backend"] == "git"
 next_steps << "cleanup-sudoers" if bool.call("sudoers_tilde")
@@ -572,9 +618,13 @@ data = {
     "source" => raw["state_source"],
     "applied" => bool.call("state_applied")
   }.compact,
-  "repositories" => (raw["state_source"].to_s.empty? ?
-    {"public" => repo.call("public"), "private" => repo.call("private")} :
-    {"source" => repo.call("source")}),
+  "repositories" => if bool.call("source_ambiguous")
+    {}
+  elsif raw.key?("repo_source_path")
+    {"source" => repo.call("source")}
+  else
+    {"public" => repo.call("public"), "private" => repo.call("private")}
+  end,
   "sudo" => {
     "noninteractive" => bool.call("sudo_noninteractive"),
     "apt" => bool.call("sudo_apt"),

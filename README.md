@@ -55,7 +55,7 @@ PFHS hosts use one Git repository. Tilde reads direct modules from its committed
 apply, Tilde records the repository and applied commit in `state.yml`. During cutover, Tilde can use the two earlier
 applied commits to identify the links that it already manages.
 
-Tilde derives desired state from the current committed public/private home repositories and targeted live checks.
+Tilde reads the committed source or configured public/private repositories and compares them with targeted live checks.
 Runtime state must not become desired state.
 
 Persistent state is intentionally compact:

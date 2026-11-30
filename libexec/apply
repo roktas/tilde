@@ -154,7 +154,7 @@ class Apply
     prepare_state
     acquire_lock
     @state = read_state
-    validate_source_state! if source_plan
+    validate_state!
     apply_actions
     write_state if advance_anchors?
     puts(JSON.pretty_generate(@apply))
@@ -1542,14 +1542,34 @@ class Apply
     validate_host_dir!(first_target)
   end
 
+  def validate_state!
+    if source_plan
+      validate_source_state!
+    elsif @state["protocol"] == "tilde/v2"
+      raise "source state requires a source plan"
+    end
+  end
+
   def validate_source_state!
-    if @state_path.file? && !%w[tilde/v1 tilde/v2].include?(@state["protocol"])
-      raise "invalid Tilde state"
+    validate_source_state_file! unless %w[tilde/v1 tilde/v2].include?(@state["protocol"])
+    raise "source state changed after planning" unless @state == (source_plan["state"] || {})
+    binding = @state["source"]
+    if @state["protocol"] == "tilde/v2" && binding && expand_target(binding) != repository_for("source")
+      raise "source repository differs from Tilde state"
     end
 
-    raise "source state changed after planning" unless @state == (source_plan["state"] || {})
-
     validate_repositories!
+  end
+
+  def validate_source_state_file!
+    expected_digest = source_plan["state_digest"]
+    return unless expected_digest || @state_path.exist?
+
+    if target.fetch("mode") == "repair" && @state_text && Digest::SHA256.hexdigest(@state_text) == expected_digest
+      return
+    end
+
+    raise "invalid Tilde state or state file changed after planning"
   end
 
   def validate_host_dir!(first_target)
@@ -1628,7 +1648,8 @@ class Apply
   def read_state
     return {} unless @state_path.file?
 
-    data = YAML.safe_load(@state_path.read, aliases: true, permitted_classes: [Date, Time])
+    @state_text = @state_path.read
+    data = YAML.safe_load(@state_text, aliases: true, permitted_classes: [Date, Time])
     data.is_a?(Hash) ? data : {}
   rescue Psych::Exception
     {}

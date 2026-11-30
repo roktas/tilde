@@ -90,6 +90,7 @@ class Plan
       core:,
       modules:
     }
+    plan[:state_digest] = Digest::SHA256.hexdigest(@state_text) if source_repo? && @state.nil? && @state_text
     plan[:actions] = ordered_actions(plan)
     plan[:plan_id] = plan_id(plan)
 
@@ -721,7 +722,8 @@ class Plan
   end
 
   def link_action_key(action)
-    [action.fetch(:target), action.fetch(:link_value)]
+    target = action.fetch(:target)
+    source_repo? ? target_path(target) : [target, action.fetch(:link_value)]
   end
 
   def previous_link_pairs_at(commit)
@@ -1040,17 +1042,18 @@ class Plan
       actions << action
     end
 
-    if source_repo?
-      previous = previous_link_actions.group_by { |action| target_path(action.fetch(:target)) }
-      actions.each do |action|
-        next unless action.fetch(:kind) == "link"
-
-        links = previous[target_path(action.fetch(:target))]
-        action[:previous_link_values] = links.map { |link| link.fetch(:link_value) }.uniq if links
-      end
-    end
-
+    record_previous_link_values(actions) if source_repo?
     actions
+  end
+
+  def record_previous_link_values(actions)
+    previous = previous_link_actions.group_by { |action| target_path(action.fetch(:target)) }
+    actions.each do |action|
+      next unless action.fetch(:kind) == "link"
+
+      links = previous[target_path(action.fetch(:target))]
+      action[:previous_link_values] = links.map { |link| link.fetch(:link_value) }.uniq if links
+    end
   end
 
   def ordered_module_actions(modules)
@@ -1093,7 +1096,12 @@ class Plan
     return legacy_link_actions if source_repo? && @state&.fetch("protocol", nil) == "tilde/v1"
 
     commit = previous_commit
-    return [] unless commit && commit_available?(commit)
+    return [] if commit.to_s.empty?
+    unless commit_available?(commit)
+      raise "applied commit is unavailable: #{commit} (#{@repo})" if source_repo?
+
+      return []
+    end
 
     links_at(commit)
   end
@@ -1105,7 +1113,9 @@ class Plan
   end
 
   def legacy_link_actions
-    applied = @state.fetch("applied", {})
+    applied = @state["applied"]
+    return [] unless applied.is_a?(Hash)
+
     %w[public private].flat_map do |role|
       commit = applied[role]
       next [] unless commit
@@ -1121,7 +1131,8 @@ class Plan
   end
 
   def previous_commit
-    @state&.dig("applied", repo_role)
+    applied = @state&.fetch("applied", nil)
+    applied[repo_role] if applied.is_a?(Hash)
   end
 
   def plan_id(plan)
@@ -1223,13 +1234,22 @@ class Plan
   def source_repo? = @module_root != @repo
 
   def validate_source_state!
-    return unless state_path.file?
+    if @state.nil?
+      raise "invalid Tilde state: #{state_path}" if state_path.exist? && !(@state_text && repair?)
 
-    raise "invalid Tilde state" unless @state && %w[tilde/v1 tilde/v2].include?(@state["protocol"])
-    return unless @state["protocol"] == "tilde/v2"
+      return
+    end
 
+    raise "invalid Tilde state" unless %w[tilde/v1 tilde/v2].include?(@state["protocol"])
+    validate_source_binding! if @state["protocol"] == "tilde/v2"
+  end
+
+  def validate_source_binding!
     binding = @state["source"]
-    raise "source repository differs from Tilde state" unless binding && Pathname.new(binding).expand_path == @repo
+    return if binding.nil? && repair?
+    return if binding && Pathname.new(binding).expand_path == @repo
+
+    raise "source repository differs from Tilde state"
   end
 
   def link_source_path(dir, source)
@@ -1280,13 +1300,8 @@ class Plan
 
   def stale_link_actions(modules)
     current = current_link_action_keys
-    if source_repo?
-      current_targets = current.keys.map { |target, _value| target_path(target) }.to_h { |target| [target, true] }
-    end
-
     previous = previous_link_actions.filter_map do |action|
       next if current.include?(link_action_key(action))
-      next if current_targets&.key?(target_path(action.fetch(:target)))
 
       stale_link_action(action)
     end
@@ -1393,7 +1408,8 @@ class Plan
   def read_state
     return nil unless state_path.file?
 
-    data = YAML.safe_load(state_path.read, aliases: true, permitted_classes: [Date, Time])
+    @state_text = state_path.read
+    data = YAML.safe_load(@state_text, aliases: true, permitted_classes: [Date, Time])
     data.is_a?(Hash) ? data : nil
   rescue Psych::Exception
     nil
@@ -1402,7 +1418,8 @@ class Plan
   def resolved_level
     return @level if @level
 
-    state_level = @state && @state.dig("applied", "level").to_s
+    applied = @state&.fetch("applied", nil)
+    state_level = applied["level"].to_s if applied.is_a?(Hash)
     return state_level if LEVELS.key?(state_level)
 
     "normal"
@@ -1606,9 +1623,9 @@ class Plan
 
   def validate_repo!
     raise "Not a directory: #{@repo}" unless @repo.directory?
-    unless Pathname.new(git("rev-parse", "--show-toplevel")).realpath == @repo.realpath
-      raise "Not a repository root: #{@repo}"
-    end
+    return if Pathname.new(git("rev-parse", "--show-toplevel")).realpath == @repo.realpath
+
+    raise "Not a repository root: #{@repo}"
   end
 
   def validate_worktree!

@@ -2,7 +2,7 @@
 
 ## 1. Purpose
 
-Tilde is an agent skill and control plane for reconciling a host with desired state stored in public and private home repositories.
+Tilde is an agent skill and control plane that configures a host from committed home repositories.
 
 This specification defines the stateless provisioning model used by Tilde. Desired state is derived from the current committed repository content. Runtime state is intentionally minimal and must not become a source of desired state.
 
@@ -30,7 +30,8 @@ Current planning answers:
 
 > Which modules or actions are safe to skip?
 
-For every run, Tilde derives desired state from the active public/private repositories and compares that desired state with targeted live facts from the host.
+For every run, Tilde compares the committed source with targeted live facts from the host. A paired deployment uses its
+configured public and private repositories.
 
 ```text
 committed repositories -> desired manifest
@@ -39,7 +40,9 @@ desired manifest + targeted live facts -> actions/results
 
 ## 3. Persistent State
 
-### PFHS source
+Tilde keeps one persistent state file at `~/.local/state/tilde/state.yml`. Other apply-time facts are ephemeral.
+
+### Single source
 
 The PFHS source is one Git checkout. Tilde reads modules from the committed `etc/` tree of that repository.
 Repository-local fan-in uses the same Git commit. A successful apply records one source binding and one applied commit.
@@ -47,7 +50,7 @@ Repository-local fan-in uses the same Git commit. A successful apply records one
 ```yaml
 protocol: tilde/v2
 skill: ~/.agents/skills/tilde
-source: ~/Dropbox
+source: ~/.local/src/local
 applied:
   level: normal
   platform: linux
@@ -59,19 +62,10 @@ Check the recorded state under the host-local lock before applying the plan. If 
 declaration, replace it atomically. Leave conflicting targets in place. Write the new state only after all required
 actions succeed. Keep the legacy sources until the rollback need ends.
 
-### Legacy state
+Once a host records `tilde/v2`, apply accepts only a plan for its configured source. If the applied source commit is
+unavailable, planning stops. Restore the missing Git object before planning cleanup.
 
-Tilde keeps exactly one persistent state file:
-
-```text
-~/.local/state/tilde/state.yml
-```
-
-The state file is the complete persistent runtime state for correctness. Other apply-time facts are ephemeral.
-
-The state file records repository bindings and the last fully applied commit anchors.
-
-Example:
+### Paired repositories
 
 ```yaml
 protocol: tilde/v1
@@ -1222,7 +1216,7 @@ authorizes:
 3. Refresh stale Git-backed runtime or desired-state checkouts when preflight requires it. If freshness cannot be
    established safely, stop with `deferred`.
 4. Read `tilde status --format shell` on the target through Tilde SSH transport.
-5. Plan on the target with the returned `tilde_public_repo`, `tilde_private_repo`, `tilde_update_mode`, `tilde_host`,
+5. Plan on the target with the returned `tilde_repo` or recorded paired bindings, `tilde_update_mode`, `tilde_host`,
    `tilde_platform`, and `tilde_level` values.
 6. Capture one apply attempt as JSON, parse that same result, and fail the workflow for `deferred`, `conflict`, `notok`,
    malformed JSON, or a non-zero apply exit.
@@ -1309,16 +1303,16 @@ trap 'rm -rf "$tmpdir"' EXIT
 
 tilde status --format shell > "$tmpdir/status.sh"
 . "$tmpdir/status.sh"
-[ -n "$tilde_public_repo" ] || exit 1
+[ -n "${tilde_repo:-}" ] || exit 1
 SCRIPT
 ```
 
-Agents MUST plan and apply on the target, not on the controller. They MUST NOT retype conventional paths such as
-`~/Dropbox/home`, `~/Dropbox/home-`, `~/.local/src/home`, or `~/.local/src/home-` when target status can supply them.
+Agents MUST plan and apply on the target. Use its `tilde_repo` value, or use its paired repository bindings if set.
 Git-backed targets without Dropbox MUST NOT gain a synthetic `~/Dropbox` tree.
 
-A fresh deploy may have no status bindings. In that case only repository paths proven by the immediately preceding
-preflight may be used. If preflight does not prove a target path, stop with `deferred`.
+If status has no bindings, use an explicit target binding or a checkout proved by the immediately preceding preflight.
+Preflight reports a single source under `repositories.source`. If both conventional single-source checkouts exist,
+preflight returns `choose-source-repository`. If the operator has not supplied a path, stop with `deferred`.
 
 Remote align uses target-local `plan --mode align` plus `apply`; it MUST NOT call `tilde align --format json`.
 
@@ -1376,6 +1370,10 @@ If the persistent state file is missing or malformed, Tilde recovers repository 
 arguments, repository frontmatter, and bounded target discovery. A successful desired-state recovery run writes
 `state.yml` with the recovered bindings and fully converged anchors. Package-only refresh or update-section-only plans
 do not establish fully converged anchors. Missing state alone does not prove that the host was never deployed.
+
+For a single source with a malformed state file, generate a repair plan. Apply compares the original file digest under
+the host lock and stops if the file changed. An unsupported protocol stops planning so an older runtime cannot replace
+state from a newer protocol.
 
 Home-policy cleanup hooks, such as Dropbox conflicted-copy cleanup after update, MUST remain bounded to the literal
 paths named by active policy. A Dropbox path resolved through a symlink or platform-specific cloud-storage location is

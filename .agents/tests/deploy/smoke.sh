@@ -155,6 +155,7 @@ main() {
 	git -C "$remote_home/.agents/skills/tilde" checkout -q "$(git -C "$skill_root" rev-parse HEAD)"
 	mkdir -p "$remote_home/.local/state/tilde"
 	cat >"$remote_home/.local/state/tilde/state.yml" <<EOF
+protocol: tilde/v1
 public: "~/Dropbox/home"
 private: "~/Dropbox/home-"
 applied:

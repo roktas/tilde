@@ -72,7 +72,6 @@ checkpoint after requested commits or pushes when practical.
 Run relevant checks after Tilde skill, helper, or module changes:
 
 ```bash
-bin/tilde plan --repo ../home --allow-dirty --platform linux --host smoke --format markdown
 .agents/tests/apply/smoke.sh
 .agents/tests/checkout/smoke.sh
 .agents/tests/deploy/smoke.sh
@@ -80,7 +79,7 @@ bin/tilde plan --repo ../home --allow-dirty --platform linux --host smoke --form
 .agents/tests/helper/smoke.sh
 .agents/tests/router/smoke.sh
 .agents/tests/status/smoke.sh
-REPO_ROOT=../home .agents/tests/plan/smoke.sh
+.agents/tests/plan/smoke.sh
 RUBOCOP_SERVER=false RUBOCOP_CACHE_ROOT=.local/var/rubocop rubocop --cache false --config .agents/tests/rubocop.yml libexec/plan libexec/apply libexec/doctor libexec/status bin/line bin/span
 mapfile -t shell_files < <(rg --hidden -l '^#!.*(bash|sh)' -g '!**/.git/**' -g '!**/.agents/state/**' -g '!**/.local/var/**')
 shellcheck "${shell_files[@]}"

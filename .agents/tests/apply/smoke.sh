@@ -463,6 +463,7 @@ test_source_cutover() {
 	local state_dir=$fixture/state
 	local target_home=$fixture/home
 	local source_repo=$fixture/home/source
+	local legacy_plan=$fixture/legacy.json
 	local plan=$fixture/source.json
 	local result=$fixture/result.json
 	local applied=$fixture/state/tilde/state.yml
@@ -518,6 +519,7 @@ test_source_cutover() {
 	ln -s "$target_home/public/links/data" "$target_home/links/public"
 	ln -s "$target_home/public/links/data" "$target_home/links/private"
 
+	HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" plan --repo "$target_home/public" --mode repair --host "$host" >"$legacy_plan"
 	HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" plan --repo "$source_repo" --mode repair --host "$host" >"$plan"
 	if HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" apply --plan "$plan" >"$result"; then
 		abort "expected migration to preserve a conflicting symlink"
@@ -536,8 +538,15 @@ test_source_cutover() {
 		ruby -rjson -e '
 			status = JSON.parse(STDIN.read)
 			abort "wrong applied source" unless status.dig("state", "applied", "source") == ARGV.fetch(0)
-			abort "wrong source checkout" unless ARGV.fetch(0).start_with?(status.dig("repositories", "source", "head"))
+			abort "wrong source checkout" unless status.dig("repositories", "source", "head") == ARGV.fetch(0)
 		' "$commit"
+
+	if HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" apply --plan "$legacy_plan" >"$result"; then
+		abort "a legacy plan must not replace source state"
+	fi
+	grep -Fq 'source state requires a source plan' "$result"
+	grep -Fqx 'protocol: tilde/v2' "$applied"
+	[[ $(readlink "$target_home/links/public") = "$source_repo/etc/links/public" ]]
 
 	HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" plan --repo "$source_repo" --mode repair --host "$host" >"$plan"
 	HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" apply --plan "$plan" >"$result"
@@ -545,6 +554,24 @@ test_source_cutover() {
 		result = JSON.parse(File.read(ARGV.fetch(0)))
 		abort "second run changed targets" if result.fetch("results").any? { |action| action.fetch("status") == "changed" }
 	' "$result"
+
+	sed "s/$commit/0000000000000000000000000000000000000000/" "$applied" >"$fixture/missing-anchor.yml"
+	mv "$fixture/missing-anchor.yml" "$applied"
+	if HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" plan --repo "$source_repo" --mode repair --host "$host" >"$plan" 2>"$fixture/plan.err"; then
+		abort "source planning must stop when the applied commit is unavailable"
+	fi
+	grep -Fq 'applied commit is unavailable' "$fixture/plan.err"
+
+	printf 'broken: [\n' >"$applied"
+	HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" plan --repo "$source_repo" --mode repair --host "$host" >"$plan"
+	printf 'different: [\n' >"$applied"
+	if HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" apply --plan "$plan" >"$result"; then
+		abort "repair must preserve a state file that changed after planning"
+	fi
+	grep -Fqx 'different: [' "$applied"
+	HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" plan --repo "$source_repo" --mode repair --host "$host" >"$plan"
+	HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" apply --plan "$plan" >"$result"
+	grep -Fqx 'protocol: tilde/v2' "$applied"
 }
 
 main() {

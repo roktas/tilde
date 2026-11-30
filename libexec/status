@@ -40,8 +40,13 @@ class Status
 
   private
 
-  def applied_anchors?(applied)
-    %w[source public private].any? { |key| !applied[key].to_s.empty? }
+  def applied_anchors?(state)
+    applied = state.fetch(:applied, {})
+    if state[:protocol] == "tilde/v2"
+      return !state[:source].to_s.empty? && !applied["source"].to_s.empty?
+    end
+
+    %w[public private].any? { |role| !applied[role].to_s.empty? }
   end
 
   def collect
@@ -304,7 +309,7 @@ class Status
     summary.merge(
       branch: git(path, "branch", "--show-current"),
       dirty: dirty?(path),
-      head: git(path, "rev-parse", "--short", "HEAD")
+      head: git(path, "rev-parse", *(label == "source" ? [] : ["--short"]), "HEAD")
     )
   rescue StandardError => e
     summary.merge(error: e.message)
@@ -334,7 +339,7 @@ class Status
   def shell_values(status)
     state = status.fetch(:state)
     applied = state.fetch(:applied, {})
-    anchors = applied_anchors?(applied)
+    anchors = applied_anchors?(state)
 
     values = {
       "tilde_host" => status.fetch(:host),
@@ -452,7 +457,7 @@ class Status
     warnings = []
     warnings << "No Tilde state.yml was found; repository bindings require explicit options." unless state[:present]
     warnings << "Tilde state.yml could not be parsed: #{state[:error]}" if state[:error]
-    if state[:present] && !state[:error] && state.fetch(:applied, {}).empty?
+    if state[:present] && !state[:error] && !applied_anchors?(state)
       warnings << "No applied anchors were found."
     end
 
