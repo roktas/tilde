@@ -347,6 +347,7 @@ EOF
 
 ```bash
 line ensure "$HOME/.profile" 'export EDITOR=vim'
+[[ $(cat "${TILDE_MODULE_DIR:?}/message.txt") = 'module resource' ]]
 ```
 
 ## Post Install
@@ -361,6 +362,7 @@ printf 'post\n' >> "$HOME/post-install"
 printf 'configure\n' > "$HOME/configure"
 ```
 EOF
+	printf 'module resource\n' >"$repo/section/message.txt"
 }
 
 write_refresh_plan() {
@@ -469,7 +471,8 @@ test_source_cutover() {
 	local applied=$fixture/state/tilde/state.yml
 	local -a anchors=()
 
-	mkdir -p "$state_dir/tilde" "$source_repo/etc/links" "$target_home/links"
+	mkdir -p "$state_dir/tilde" "$source_repo/etc/links" "$source_repo/lib/shared" "$target_home/links"
+	touch "$source_repo/lib/shared/item"
 	platform=linux
 	[[ $(uname -s) != Darwin ]] || platform=macos
 	for role in public private; do
@@ -511,10 +514,11 @@ test_source_cutover() {
 	  links:
 	    public: ~/links/public
 	    private: ~/links/private
+	    ../../lib/shared/: ~/shared
 	---
 	EOF
 	git -C "$source_repo" init -q
-	git -C "$source_repo" add etc
+	git -C "$source_repo" add etc lib
 	git -C "$source_repo" -c user.name=Test -c user.email=test@example.invalid commit -qm 'Initialize source'
 	ln -s "$target_home/public/links/data" "$target_home/links/public"
 	ln -s "$target_home/public/links/data" "$target_home/links/private"
@@ -554,6 +558,17 @@ test_source_cutover() {
 		result = JSON.parse(File.read(ARGV.fetch(0)))
 		abort "second run changed targets" if result.fetch("results").any? { |action| action.fetch("status") == "changed" }
 	' "$result"
+
+	[[ $(readlink "$target_home/shared/item") = "$source_repo/lib/shared/item" ]]
+	ruby -pi -e 'sub("../../lib/shared/: ~/shared", "item: ~/shared/item")' "$source_repo/etc/links/README.md"
+	git -C "$source_repo" rm -q lib/shared/item
+	touch "$source_repo/etc/links/item"
+	git -C "$source_repo" add etc
+	git -C "$source_repo" -c user.name=Test -c user.email=test@example.invalid commit -qm 'Replace fan-in source'
+	HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" plan --repo "$source_repo" --mode repair --host "$host" >"$plan"
+	HOME=$target_home XDG_STATE_HOME=$state_dir "$tilde" apply --plan "$plan" >"$result"
+	[[ $(readlink "$target_home/shared/item") = "$source_repo/etc/links/item" ]]
+	commit=$(git -C "$source_repo" rev-parse HEAD)
 
 	sed "s/$commit/0000000000000000000000000000000000000000/" "$applied" >"$fixture/missing-anchor.yml"
 	mv "$fixture/missing-anchor.yml" "$applied"

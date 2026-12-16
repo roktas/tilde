@@ -690,6 +690,9 @@ Tilde uses fenced shell code blocks in module README files.
 
 No new declarative patch language is introduced.
 
+Tilde supplies the absolute module directory in `TILDE_MODULE_DIR` when it runs a section. Use this path to read
+module resources. The block inherits the working directory of the apply process.
+
 Executable code blocks MUST be idempotent or guarded.
 
 Tilde does not keep per-block marker state.

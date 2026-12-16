@@ -1338,13 +1338,14 @@ class Apply
     section ? "#{section} did not change in this run" : "run condition not met"
   end
 
-  def run_block(block)
+  def run_block(action, block)
     file = Tempfile.new(["tilde-section", ".sh"])
     log = Tempfile.new(["tilde-sudo", ".jsonl"])
     log.close
     file.write(block)
     file.close
-    stdout, stderr, status = Open3.capture3(runtime_env(log.path), "bash", file.path)
+    env = runtime_env(log.path).merge("TILDE_MODULE_DIR" => action["module_dir"])
+    stdout, stderr, status = Open3.capture3(env, "bash", file.path)
     [stdout, stderr, status, sudo_events(log.path)]
   ensure
     file&.close!
@@ -1394,7 +1395,7 @@ class Apply
   end
 
   def section_block_result(action, block, index, blocks)
-    stdout, stderr, status, sudo_events = run_block(block)
+    stdout, stderr, status, sudo_events = run_block(action, block)
     result = {"index" => index + 1, "stdout" => stdout, "stderr" => stderr, "exit" => status.exitstatus}
     result["sudo"] = sudo_events unless sudo_events.empty?
     blocks << result
@@ -1604,6 +1605,14 @@ class Apply
   def validate_section!(action)
     raise "section action must be bash-only" unless action.fetch("bash_only")
     raise "section action must include bash blocks" if action.fetch("bash_blocks").empty?
+
+    return unless action.key?("module_dir")
+
+    directory = Pathname.new(action.fetch("module_dir"))
+    repo = repository_for(action.fetch("repo_role"))
+    return if directory.absolute? && directory.directory? && path_inside?(directory.realpath, repo.realpath)
+
+    raise "section module directory is outside its repository: #{directory}"
   end
 
   def validate_source!(action)

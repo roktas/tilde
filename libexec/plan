@@ -642,10 +642,10 @@ class Plan
     tree_children_at(@head, relative_dir).map { |child| source_dir.join(Pathname.new(child).basename) }
   end
 
-  def fan_in_children_at(commit, dir, source, source_dir)
+  def fan_in_children_at(commit, source_dir)
     return source_dir.children.sort_by { |child| child.basename.to_s } unless path_inside?(source_dir, @repo)
 
-    tree_children_at(commit, File.join(dir, source))
+    tree_children_at(commit, source_dir.relative_path_from(@repo).to_s)
   end
 
   def current_fan_in_children(dir, source, source_dir)
@@ -872,7 +872,7 @@ class Plan
 
     source_dir = fan_in_source_dir_at(dir, source)
     prefix = link.fetch(:prefix)
-    children = fan_in_children_at(commit, dir, source, source_dir)
+    children = fan_in_children_at(commit, source_dir)
 
     children.filter_map do |child|
       child_path = Pathname.new(child.to_s)
@@ -1458,6 +1458,7 @@ class Plan
       kind:,
       module_id: mod.fetch(:id),
       module_name: mod.fetch(:name),
+      module_dir: File.dirname(mod.fetch(:readme)),
       phase: mod.fetch(:phase),
       repo_role: mod.fetch(:repo_role),
       name:,
