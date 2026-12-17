@@ -19,7 +19,7 @@ Load this reference when editing this repository, the Tilde skill, helper script
 - Sudo classifier and handoff implementation: `libexec/sudo`
 - Provisioning state: `~/.local/state/tilde/state.yml`
 - Agent resume checkpoint: `.agents/state/checkpoints/assistant.md`
-- Shared notes and TODO inbox: `.agents/notes/todo.md`
+- Local TODO inbox: `.agents/notes/todo.md` (ignored by Git)
 - Local task state: `.agents/state/tasks/`
 
 Keep Tilde design drafts and next-specification working notes under `.agents/notes/`. Promote durable decisions into
